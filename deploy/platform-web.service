@@ -1,0 +1,29 @@
+[Unit]
+Description=Accounting platform bootstrap web
+Wants=network-online.target platform-worker.service
+After=network-online.target platform-worker.service
+
+[Service]
+Type=simple
+User=platform
+Group=platform
+WorkingDirectory=/opt/platform
+EnvironmentFile=/etc/platform/runtime.env
+Environment=LEPTOS_OUTPUT_NAME=platform-web
+Environment=LEPTOS_SITE_ROOT=/opt/platform/site
+Environment=LEPTOS_SITE_PKG_DIR=pkg
+Environment=LEPTOS_SITE_ADDR=127.0.0.1:8080
+Environment=LEPTOS_ENV=PROD
+ExecStart=/opt/platform/platform-web
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=platform/esocial
+StateDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

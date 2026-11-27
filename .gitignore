@@ -1,0 +1,12 @@
+/target/
+.env
+*.zip
+*.xlsx
+*.xml
+/data/
+/storage/
+/fixtures/*
+!/fixtures/synthetic/
+!/fixtures/synthetic/**/*.xml
+!/fixtures/synthetic/**/*.zip
+!/fixtures/synthetic/**/*.xlsx

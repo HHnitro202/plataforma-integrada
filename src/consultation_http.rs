@@ -1,0 +1,226 @@
+mod repository;
+
+use crate::esocial_http::loopback_browser_request;
+use axum::{
+    extract::{rejection::JsonRejection, DefaultBodyLimit, State},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{Months, NaiveDate};
+use module_esocial::{business::is_month, consultation::*};
+use platform_core::identifier::{identifier_search_key, IdentifierKind};
+use sqlx::PgPool;
+use std::{collections::BTreeSet, sync::Arc};
+use tokio::sync::Semaphore;
+
+const PATH: &str = "/api/esocial/consulta";
+struct Service {
+    pool: PgPool,
+    capacity: Arc<Semaphore>,
+}
+
+pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
+    Router::new()
+        .route("/api/esocial/consulta/empresas", get(companies))
+        .route("/api/esocial/consulta/competencias", post(competences))
+        .route(PATH, post(report))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .route_layer(middleware::from_fn(loopback_browser_request))
+        .with_state(Arc::new(Service {
+            pool,
+            capacity: Arc::new(Semaphore::new(3)),
+        }))
+}
+
+async fn companies(
+    State(service): State<Arc<Service>>,
+) -> Result<Json<Vec<CompanyOption>>, Problem> {
+    Ok(Json(repository::companies(&service.pool).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct CompanyRequest {
+    company_id: i64,
+}
+
+async fn competences(
+    State(service): State<Arc<Service>>,
+    data: Result<Json<CompanyRequest>, JsonRejection>,
+) -> Result<Json<Vec<String>>, Problem> {
+    let Json(input) = data.map_err(Problem::json)?;
+    Ok(Json(
+        repository::competences(&service.pool, input.company_id).await?,
+    ))
+}
+
+async fn report(
+    State(service): State<Arc<Service>>,
+    data: Result<Json<Query>, JsonRejection>,
+) -> Result<Json<Report>, Problem> {
+    let Json(mut query) = data.map_err(Problem::json)?;
+    let periods = validate(&mut query)?;
+    let capacity = service.capacity.clone().try_acquire_owned().map_err(|_| {
+        Problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Há consultas em andamento. Tente novamente.",
+        )
+    })?;
+    let (input, sources, more_sources) =
+        repository::snapshot(&service.pool, &query, &periods).await?;
+    let result = tokio::task::spawn_blocking(move || {
+        let _capacity = capacity;
+        let mut result = calculate(&query, periods, input).map_err(|error| {
+            if error.is::<TooManyRubrics>() {
+                return Problem::input(
+                    "Há rubricas demais para este intervalo. Reduza o período ou aplique filtros.",
+                );
+            }
+            Problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Os totais excedem a precisão suportada.",
+            )
+        })?;
+        if query.worker.is_some() {
+            let detail = result.detail.as_mut().ok_or(Problem::missing())?;
+            detail.sources = sources;
+            detail.more_sources = more_sources;
+        }
+        Ok::<_, Problem>(result)
+    })
+    .await
+    .map_err(|_| Problem::unavailable())??;
+    Ok(Json(result))
+}
+
+fn validate(query: &mut Query) -> Result<Vec<String>, Problem> {
+    if query.company_id <= 0
+        || !is_month(&query.first)
+        || !is_month(&query.last)
+        || query.first > query.last
+    {
+        return Err(Problem::input(
+            "Selecione uma empresa e um intervalo de competências válido.",
+        ));
+    }
+    let mut date = NaiveDate::parse_from_str(&format!("{}-01", query.first), "%Y-%m-%d")
+        .map_err(|_| Problem::input("Competência inválida."))?;
+    let mut periods = vec![];
+    loop {
+        let period = date.format("%Y-%m").to_string();
+        periods.push(period.clone());
+        if periods.len() > 60 {
+            return Err(Problem::input(
+                "Selecione um intervalo de até 60 competências.",
+            ));
+        }
+        if period == query.last {
+            break;
+        }
+        date = date
+            .checked_add_months(Months::new(1))
+            .ok_or(Problem::input("Competência inválida."))?;
+    }
+    if query.name.len() > 300 || query.matricula.len() > 30 || query.cpf.len() > 40 {
+        return Err(Problem::input("Um dos filtros excede o tamanho permitido."));
+    }
+    query.name = query.name.trim().to_lowercase();
+    query.matricula = query.matricula.trim().to_lowercase();
+    if !query.cpf.trim().is_empty() {
+        query.cpf = identifier_search_key(&query.cpf)
+            .filter(|key| key.len() <= 11 && key.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or(Problem::input(
+                "Informe apenas os dígitos do CPF ou seu formato usual.",
+            ))?;
+    } else {
+        query.cpf.clear();
+    }
+    if let Some(worker) = query.worker.as_mut() {
+        worker.cpf = IdentifierKind::Cpf
+            .normalize(&worker.cpf)
+            .ok_or(Problem::missing())?;
+        match (&worker.contract, query.group) {
+            (None, GroupBy::Person) => {}
+            (Some(ContractKey::Registered(id)), GroupBy::Relationship) if *id > 0 => {}
+            (Some(ContractKey::Unregistered(matricula)), GroupBy::Relationship)
+                if matricula.as_ref().is_none_or(|value| value.len() <= 128) => {}
+            (Some(ContractKey::SourceGroup(group)), GroupBy::Relationship)
+                if group.split_once(':').is_some_and(|(hash, group)| {
+                    hash.len() == 64
+                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && group.parse::<i32>().is_ok()
+                }) => {}
+            _ => return Err(Problem::missing()),
+        }
+    }
+    if query
+        .rate
+        .is_some_and(|rate| rate.is_sign_negative() || rate > 1.into())
+    {
+        return Err(Problem::input("Informe um percentual de zero a 100%."));
+    }
+    if query.overrides.len() > 512
+        || query.overrides.iter().any(|rule| {
+            rule.rubric.code.is_empty()
+                || rule.rubric.code.len() > 128
+                || rule
+                    .rubric
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| table.len() > 128)
+        })
+        || query
+            .overrides
+            .iter()
+            .map(|rule| &rule.rubric)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != query.overrides.len()
+    {
+        return Err(Problem::input(
+            "Os ajustes de rubricas são inválidos ou excedem o limite.",
+        ));
+    }
+    Ok(periods)
+}
+
+#[derive(Debug)]
+pub(super) struct Problem(StatusCode, &'static str);
+impl Problem {
+    fn input(message: &'static str) -> Self {
+        Self(StatusCode::BAD_REQUEST, message)
+    }
+    fn missing() -> Self {
+        Self(
+            StatusCode::NOT_FOUND,
+            "Empresa ou trabalhador não encontrado nesta consulta.",
+        )
+    }
+    fn unavailable() -> Self {
+        Self(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "A consulta está indisponível. Confira se o banco está atualizado.",
+        )
+    }
+    fn too_large() -> Self {
+        Self::input("O resultado excede o limite da consulta. Reduza o intervalo ou use filtros mais específicos.")
+    }
+    fn json(error: JsonRejection) -> Self {
+        Self(
+            error.status(),
+            "Não foi possível ler os filtros da consulta.",
+        )
+    }
+}
+impl From<sqlx::Error> for Problem {
+    fn from(_: sqlx::Error) -> Self {
+        Self::unavailable()
+    }
+}
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"message": self.1}))).into_response()
+    }
+}

@@ -1,0 +1,26 @@
+[Unit]
+Description=Accounting platform eSocial import worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=platform
+Group=platform
+WorkingDirectory=/opt/platform
+EnvironmentFile=/etc/platform/runtime.env
+Environment=LEPTOS_ENV=PROD
+Environment=LEPTOS_SITE_ROOT=/opt/platform/site
+ExecStart=/opt/platform/platform-web --worker
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=platform/esocial
+StateDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
