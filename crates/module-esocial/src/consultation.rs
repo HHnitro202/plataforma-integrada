@@ -45,8 +45,8 @@ pub enum Sort {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AverageMethod {
-    #[default]
     Elapsed,
+    #[default]
     Inclusive,
 }
 
@@ -292,12 +292,47 @@ pub struct Detail {
     pub lines: Vec<DetailLine>,
     pub sources: Vec<Source>,
     pub more_sources: bool,
+    #[serde(default)]
+    pub profile_months: Vec<ProfileMonth>,
+    #[serde(default)]
+    pub original_items: Vec<OriginalItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ProfileMonth {
+    pub period: String,
+    pub rubrics: Vec<ProfileLine>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ProfileLine {
+    pub rubric: RubricKey,
+    pub description: String,
+    pub include_value: bool,
+    pub count_hours: bool,
+    /// True when an original item was found for this rubric and month.
+    pub present: bool,
+    pub figures: Option<Figures>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OriginalItem {
+    pub period: String,
+    pub rubric: RubricKey,
+    pub matricula: Option<String>,
+    pub quantity: Option<Decimal>,
+    pub amount: Decimal,
+    pub factor: Option<Decimal>,
+    pub natures: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Report {
     pub company: CompanyOption,
     pub periods: Vec<String>,
+    /// Company-wide coverage of the selected interval, independent of worker filters.
+    #[serde(default)]
+    pub company_periods: Vec<String>,
     pub workers: Vec<Worker>,
     pub columns: Vec<Rubric>,
     pub monthly_totals: Vec<Month>,

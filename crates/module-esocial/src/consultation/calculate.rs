@@ -45,6 +45,7 @@ pub struct Pending {
 
 pub struct Dataset {
     pub company: CompanyOption,
+    pub company_periods: Vec<String>,
     pub catalogs: Vec<AppliedCatalog>,
     pub registrations: Vec<Registration>,
     pub remuneration: Vec<Remuneration>,
@@ -783,6 +784,8 @@ fn report(
                     lines: lines.clone(),
                     sources: Vec::new(),
                     more_sources: false,
+                    profile_months: profile_months(&rules, &worker.months, &lines)?,
+                    original_items: Vec::new(),
                 });
             }
             if !paginate {
@@ -829,6 +832,7 @@ fn report(
         worker_lines,
         summary: Report {
             company: input.company,
+            company_periods: input.company_periods,
             workers: workers
                 .into_iter()
                 .skip((page - 1) * PAGE_SIZE)
@@ -867,6 +871,99 @@ fn report(
             detail,
         },
     })
+}
+
+fn profile_months(
+    rules: &Rules<'_>,
+    months: &[Month],
+    lines: &[DetailLine],
+) -> Result<Vec<ProfileMonth>> {
+    let mut lines_by_period = BTreeMap::<_, Vec<_>>::new();
+    for line in lines {
+        lines_by_period
+            .entry(line.period.as_str())
+            .or_default()
+            .push(line);
+    }
+    months
+        .iter()
+        .map(|month| {
+            let period = month.period.as_str();
+            let keys: BTreeSet<_> = if rules.reference {
+                REFERENCE_PROFILE
+                    .iter()
+                    .map(|rule| RubricKey {
+                        code: rule.code.into(),
+                        table: None,
+                    })
+                    .collect()
+            } else {
+                rules
+                    .rules
+                    .iter()
+                    .filter_map(|(&key, versions)| {
+                        versions
+                            .iter()
+                            .any(|rule| {
+                                applies(rule, period)
+                                    && (rule.include_value.is_some() || rule.count_hours.is_some())
+                            })
+                            .then_some(key.clone())
+                    })
+                    .chain(rules.overrides.keys().map(|&key| key.clone()))
+                    .collect()
+            };
+            let mut rubrics: BTreeMap<_, _> = keys
+                .into_iter()
+                .map(|key| {
+                    let flags = rules.resolve(&key, period);
+                    let line = ProfileLine {
+                        rubric: key.clone(),
+                        description: flags.description,
+                        include_value: flags.include_value,
+                        count_hours: flags.count_hours,
+                        present: false,
+                        figures: month.figures.as_ref().map(|_| Figures::default()),
+                    };
+                    (key, line)
+                })
+                .collect();
+            for line in lines_by_period.get(period).into_iter().flatten() {
+                let key = if rubrics.contains_key(&line.rubric) {
+                    line.rubric.clone()
+                } else {
+                    RubricKey {
+                        code: line.rubric.code.clone(),
+                        table: None,
+                    }
+                };
+                if let Some(target) = rubrics.get_mut(&key) {
+                    target.present = true;
+                    target
+                        .figures
+                        .get_or_insert_with(Figures::default)
+                        .accumulate(&line.figures)?;
+                }
+            }
+            let rubrics = if rules.reference {
+                REFERENCE_PROFILE
+                    .iter()
+                    .filter_map(|rule| {
+                        rubrics.remove(&RubricKey {
+                            code: rule.code.into(),
+                            table: None,
+                        })
+                    })
+                    .collect()
+            } else {
+                rubrics.into_values().collect()
+            };
+            Ok(ProfileMonth {
+                period: period.into(),
+                rubrics,
+            })
+        })
+        .collect()
 }
 
 fn worker_months(
@@ -986,6 +1083,7 @@ mod tests {
                 id: 1,
                 name: "Empresa fictícia".into(),
             },
+            company_periods: vec!["2028-02".into()],
             catalogs: Vec::new(),
             registrations,
             remuneration,
@@ -1036,6 +1134,7 @@ mod tests {
 
     #[test]
     fn divisor_includes_both_endpoints_in_the_report_and_validates_calendar_bounds() {
+        assert_eq!(Query::default().average_method, AverageMethod::Inclusive);
         for method in [AverageMethod::Elapsed, AverageMethod::Inclusive] {
             assert_eq!(monthly_divisor("2026-09", "2026-09", method).unwrap(), 1);
             assert!(monthly_divisor("2026-10", "2026-09", method).is_err());
@@ -1066,6 +1165,36 @@ mod tests {
         assert_eq!(result.monthly_divisor, 2);
         assert_eq!(result.average.unwrap().value, Decimal::new(14645, 3));
         assert_eq!(result.percentage.unwrap().base, Decimal::new(2929, 2));
+    }
+
+    #[test]
+    fn worker_grid_distinguishes_absent_rubrics_from_absent_remuneration() {
+        let periods: Vec<String> = vec!["2028-02".into(), "2028-03".into()];
+        let input = dataset();
+        let worker = WorkerKey {
+            cpf: input.registrations[0].cpf.clone(),
+            contract: None,
+        };
+        let query = Query {
+            first: periods[0].clone(),
+            last: periods[1].clone(),
+            worker: Some(worker),
+            reference_profile: true,
+            ..Query::default()
+        };
+        let report = calculate(&query, periods, input).unwrap();
+        let detail = report.detail.unwrap();
+        let february = &detail.profile_months[0].rubrics;
+        assert_eq!(february.len(), REFERENCE_PROFILE.len());
+        assert!(february[0].present);
+        assert!(!february[1].present);
+        assert_eq!(february[1].figures, Some(Figures::default()));
+        assert!(detail.profile_months[1]
+            .rubrics
+            .iter()
+            .all(|line| !line.present && line.figures.is_none()));
+        assert_eq!(report.company_periods, ["2028-02"]);
+        assert_eq!(report.monthly_divisor, 2);
     }
 
     #[test]
@@ -1236,6 +1365,7 @@ mod tests {
         active.status = Some(Status::Active);
         let selected = Dataset {
             company: input.company.clone(),
+            company_periods: input.company_periods.clone(),
             catalogs: vec![],
             registrations: input
                 .registrations
@@ -1281,6 +1411,6 @@ mod tests {
         );
         assert_eq!(worker.months[3].figures, Some(Figures::default()));
         assert!(!report.average.unwrap().provisional);
-        assert_eq!(report.monthly_divisor, 5);
+        assert_eq!(report.monthly_divisor, 6);
     }
 }

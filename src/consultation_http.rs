@@ -1,4 +1,6 @@
 mod repository;
+#[cfg(test)]
+mod workbook_check;
 
 use crate::esocial_http::loopback_browser_request;
 use axum::{
@@ -68,8 +70,7 @@ async fn report(
             "Há consultas em andamento. Tente novamente.",
         )
     })?;
-    let (input, sources, more_sources) =
-        repository::snapshot(&service.pool, &query, &periods).await?;
+    let (input, worker_data) = repository::snapshot(&service.pool, &query, &periods).await?;
     let result = tokio::task::spawn_blocking(move || {
         let _capacity = capacity;
         let mut result = calculate(&query, periods, input).map_err(|error| {
@@ -85,8 +86,9 @@ async fn report(
         })?;
         if query.worker.is_some() {
             let detail = result.detail.as_mut().ok_or(Problem::missing())?;
-            detail.sources = sources;
-            detail.more_sources = more_sources;
+            detail.sources = worker_data.sources;
+            detail.more_sources = worker_data.more_sources;
+            detail.original_items = worker_data.original_items;
         }
         Ok::<_, Problem>(result)
     })

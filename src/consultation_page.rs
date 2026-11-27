@@ -465,8 +465,8 @@ fn AdvancedFilters(screen: Screen) -> impl IntoView {
                         on:change=move |event|query.update(|q|q.average_method=if event_target_value(&event)=="inclusive" {
                             AverageMethod::Inclusive
                         } else {AverageMethod::Elapsed})>
-                        <option value="elapsed">{AverageMethod::Elapsed.label()}</option>
                         <option value="inclusive">{AverageMethod::Inclusive.label()}</option>
+                        <option value="elapsed">{AverageMethod::Elapsed.label()}</option>
                     </select>
                 </label>
                 <label class="payroll-field">"Percentual adicional (%)"
@@ -667,6 +667,14 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
     let company = report.company.name.clone();
     let pending = report.pending_company;
     let applied = screen.applied.get_untracked();
+    let missing_periods = report
+        .periods
+        .iter()
+        .filter(|period| !report.company_periods.contains(period))
+        .cloned()
+        .collect::<Vec<_>>();
+    let period_summary = format!("{} competências selecionadas · {} com remuneração efetiva da empresa · {} sem remuneração efetiva da empresa",
+        report.periods.len(), report.company_periods.len(), missing_periods.len());
     let report = std::sync::Arc::new(report);
     view! {
         <section class="payroll-card registry-step">
@@ -674,6 +682,11 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
             <div class="consultation-applied">
                 <strong>"Filtros aplicados"</strong>
                 {applied.as_ref().map(|query|view!{<p>{applied_filters(query)}</p>})}
+                <p>{period_summary}</p>
+                <p>{format!("{} · Divisor mensal: {}",report.average_method.label(),report.monthly_divisor)}</p>
+                {(!missing_periods.is_empty()).then(||view!{<p class="notice">
+                    "Sem remuneração efetiva da empresa nas competências " {missing_periods.join(", ")} ". O divisor permanece o do período selecionado."
+                </p>})}
                 {applied.as_ref().is_some_and(|query|query.status.is_some()).then(||view!{
                     <p class="notice">"A situação atual do vínculo restringe este resultado e pode excluir remunerações históricas válidas."</p>
                 })}
@@ -688,7 +701,6 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
                 } else { None }
             }.map(|warning|view!{<p role="status" class="notice">{warning}</p>})}
             <p>{format!("{} resultados · {} com remuneração efetiva", report.worker_count, report.workers_with_remuneration)}</p>
-            <p>{format!("{} · Divisor mensal: {}",report.average_method.label(),report.monthly_divisor)}</p>
             {report.catalogs.iter().map(|entry|view!{<p>{format!("{} · {} · {} · {} a {}",entry.catalog,entry.source,
                 entry.profile.as_deref().unwrap_or("Perfil não definido"),entry.first,entry.last)}</p>}).collect_view()}
             {report.unclassified.then(||view!{<details class="consultation-rules notice">
@@ -710,7 +722,7 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
                 <summary>"Ajustar inclusões para esta consulta"</summary>
                 <Rules screen columns=report.columns.clone()/>
             </details>
-            {report.detail.clone().map(|detail| view!{<WorkerDetail screen detail divisor=report.monthly_divisor/>})}
+            {report.detail.clone().map(|detail| view!{<WorkerDetail screen detail divisor=report.monthly_divisor company_periods=report.company_periods.clone()/>})}
             <div class="payroll-actions" aria-label="Visualização">
                 <button type="button" class="registry-secondary" aria-pressed=move || (screen.tab.get()==Tab::Monthly).to_string() on:click=move |_|screen.tab.set(Tab::Monthly)>"Totais mensais"</button>
                 <button type="button" class="registry-secondary" aria-pressed=move || (screen.tab.get()==Tab::Rubrics).to_string() on:click=move |_|screen.tab.set(Tab::Rubrics)>"Totais por rubrica"</button>
@@ -889,7 +901,12 @@ fn yes_no(value: bool) -> &'static str {
 }
 
 #[component]
-fn WorkerDetail(screen: Screen, detail: Detail, divisor: u32) -> impl IntoView {
+fn WorkerDetail(
+    screen: Screen,
+    detail: Detail,
+    divisor: u32,
+    company_periods: Vec<String>,
+) -> impl IntoView {
     let worker = &detail.worker;
     let period = worker
         .months
@@ -914,28 +931,30 @@ fn WorkerDetail(screen: Screen, detail: Detail, divisor: u32) -> impl IntoView {
             job.matricula.as_deref().unwrap_or("Sem matrícula"),job.admission.as_deref().unwrap_or("—"),
             job.termination.as_deref().unwrap_or("—"),job.status.label())}</li>}).collect_view()}</ul>
         <div class="payroll-table-wrap"><table class="payroll-table">
-            <caption>"Remuneração por competência e rubrica"</caption>
+            <caption>"Rubricas do perfil por competência"</caption>
             <thead><tr><th scope="col">"Competência"</th><th scope="col">"Código / tabela"</th><th scope="col">"Descrição"</th>
-                <th scope="col">"Quantidade original"</th><th scope="col">"Valor original"</th><th scope="col">"Incluir valor"</th>
-                <th scope="col">"Contar horas"</th><th scope="col">"Classificação"</th><th scope="col">"Valor considerado"</th><th scope="col">"Horas consideradas"</th>
-            </tr></thead>
-            <tbody>{worker.months.iter().map(|month| {
-                let rows=detail.lines.iter().filter(|line|line.period==month.period).map(|line| {
-                    let quantity=line.raw_quantity.map_or_else(||"Ausente".into(),|quantity| {
-                        let value=number(quantity, quantity.normalize().scale().max(2));
-                        if line.missing_quantity {format!("{value} (parcial)")} else {value}
-                    });
-                    view!{<tr><td>{line.period.clone()}</td>
+                <th scope="col">"Incluir valor"</th><th scope="col">"Contar horas"</th><th scope="col">"Disponibilidade"</th>
+                <th scope="col">"Valor considerado"</th><th scope="col">"Horas consideradas"</th></tr></thead>
+            <tbody>{worker.months.iter().zip(&detail.profile_months).map(|(month, profile)| {
+                let availability = if !company_periods.contains(&month.period) { "Sem remuneração efetiva da empresa" } else { month_coverage(month) };
+                let rows = profile.rubrics.iter().map(|line| {
+                    let status = if line.present { "Consta no evento" }
+                        else if line.figures.is_some() { "Rubrica ausente no evento" }
+                        else { availability };
+                    view!{<tr><td>{month.period.clone()}</td>
                         <td>{line.rubric.table.as_ref().map_or_else(||line.rubric.code.clone(),|table|format!("{} / {table}",line.rubric.code))}</td>
-                        <td>{line.description.clone()}</td><td>{quantity}</td><td>{currency(line.raw_value)}</td><td>{yes_no(line.include_value)}</td>
-                        <td>{yes_no(line.count_hours)}</td><td>{scope_label(line.scope)}</td>
-                        <td>{amount(Some(&line.figures))}</td><td>{hours(Some(&line.figures))}</td></tr>}
+                        <td>{line.description.clone()}</td>
+                        <td>{yes_no(line.include_value)}</td><td>{yes_no(line.count_hours)}</td><td>{status}</td>
+                        <td>{amount(line.figures.as_ref())}</td><td>{hours(line.figures.as_ref())}</td></tr>}
                 }).collect_view();
-                view!{{rows}<tr><th scope="row" colspan="8">{format!("Subtotal {} · {}",month.period,month_coverage(month))}</th>
-                    <td>{amount(month.figures.as_ref())}</td><td>{hours(month.figures.as_ref())}</td></tr>}
+                let no_profile = profile.rubrics.is_empty().then_some(" · Sem rubricas de perfil configuradas");
+                view!{{rows}<tr class="consultation-subtotal"><th scope="row" colspan="6">
+                    {format!("Subtotal {} · {}",month.period,availability)} {no_profile}
+                </th><td>{amount(month.figures.as_ref())}</td><td>{hours(month.figures.as_ref())}</td></tr>}
             }).collect_view()}</tbody>
-            <tfoot><tr><th scope="row" colspan="8">"Total do período"</th><td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td></tr></tfoot>
+            <tfoot><tr><th scope="row" colspan="6">"Total do período"</th><td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td></tr></tfoot>
         </table></div>
+        <OriginalItems items=detail.original_items/>
         {(!detail.sources.is_empty()).then(||view!{<details><summary>"Eventos efetivos de origem"</summary>
             <ul>{detail.sources.into_iter().map(|source|view!{<li>{format!("{} · Evento {} · Recibo {} · Importação {}",
                 source.period,source.event_id.as_deref().unwrap_or("—"),source.receipt.as_deref().unwrap_or("—"),
@@ -943,4 +962,42 @@ fn WorkerDetail(screen: Screen, detail: Detail, divisor: u32) -> impl IntoView {
             {detail.more_sources.then_some("Exibindo os primeiros 100 eventos.")}
         </details>})}
     </article>}
+}
+
+#[component]
+fn OriginalItems(items: Vec<OriginalItem>) -> impl IntoView {
+    let opened = RwSignal::new(false);
+    let items = std::sync::Arc::new(items);
+    view! {
+        <details class="consultation-rules" on:toggle=move |event| {
+            let element = event_target::<leptos::web_sys::Element>(&event);
+            opened.set(element.has_attribute("open"));
+        }>
+            <summary>"Ver todos os itens originais"</summary>
+            {move ||opened.get().then(||{
+                let items = items.clone();
+                if items.is_empty() {
+                    return view!{<p>"Nenhum item de remuneração efetiva neste período."</p>}.into_any();
+                }
+                view!{<div class="payroll-table-wrap"><table class="payroll-table">
+                    <thead><tr><th scope="col">"Competência"</th><th scope="col">"Matrícula"</th><th scope="col">"Código"</th>
+                        <th scope="col">"Tabela"</th><th scope="col">"Quantidade original"</th><th scope="col">"Valor original"</th>
+                        <th scope="col">"Fator"</th><th scope="col">"Natureza no recibo"</th></tr></thead>
+                    <tbody>{items.iter().map(|item|view!{<tr>
+                        <td>{item.period.clone()}</td><td>{item.matricula.clone().unwrap_or_else(||"—".into())}</td>
+                        <td>{item.rubric.code.clone()}</td><td>{item.rubric.table.clone().unwrap_or_else(||"—".into())}</td>
+                        <td>{original_quantity(item.quantity)}</td><td>{currency(item.amount)}</td>
+                        <td>{original_quantity(item.factor)}</td><td>{item.natures.join(", ")}</td>
+                    </tr>}).collect_view()}</tbody>
+                </table></div>}.into_any()
+            })}
+        </details>
+    }
+}
+
+fn original_quantity(value: Option<Decimal>) -> String {
+    value.map_or_else(
+        || "—".into(),
+        |value| number(value, value.normalize().scale().max(2)),
+    )
 }

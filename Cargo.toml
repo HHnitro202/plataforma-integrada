@@ -38,6 +38,7 @@ gloo-net = { version = "0.6", default-features = false, features = ["http", "jso
 web-sys = { version = "0.3", features = ["Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "File", "FileList", "FormData", "HtmlFormElement", "HtmlSelectElement"], optional = true }
 
 [dev-dependencies]
+calamine = { version = "0.38", features = ["dates"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 zip = { version = "2.4", default-features = false }

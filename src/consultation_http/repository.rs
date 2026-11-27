@@ -31,15 +31,27 @@ async fn company(conn: &mut PgConnection, id: i64) -> Result<CompanyOption> {
 pub(super) async fn competences(pool: &PgPool, id: i64) -> Result<Vec<String>> {
     let mut connection = pool.acquire().await?;
     company(&mut connection, id).await?;
+    effective_competences(&mut connection, id, None, None).await
+}
+
+async fn effective_competences(
+    conn: &mut PgConnection,
+    id: i64,
+    first: Option<&str>,
+    last: Option<&str>,
+) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT DISTINCT e.competence FROM esocial.effective_remuneration_events e
         WHERE e.company_id=$1 AND e.assessment='1'
+        AND e.competence BETWEEN coalesce($2,'0001-01') AND coalesce($3,'9999-12')
         AND EXISTS (SELECT 1 FROM esocial.remuneration_items i
           WHERE i.xml_hash=e.xml_hash AND i.period_kind='monthly' AND i.period=e.competence)
         ORDER BY e.competence",
     )
     .bind(id)
-    .fetch_all(&mut *connection)
+    .bind(first)
+    .bind(last)
+    .fetch_all(conn)
     .await?)
 }
 
@@ -70,11 +82,18 @@ struct Item {
     nature_groups: sqlx::types::Json<Vec<Vec<String>>>,
 }
 
+#[derive(Default)]
+pub(super) struct WorkerDetailData {
+    pub sources: Vec<Source>,
+    pub more_sources: bool,
+    pub original_items: Vec<OriginalItem>,
+}
+
 pub(super) async fn snapshot(
     pool: &PgPool,
     query: &Query,
     periods: &[String],
-) -> Result<(Dataset, Vec<Source>, bool)> {
+) -> Result<(Dataset, WorkerDetailData)> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -83,6 +102,13 @@ pub(super) async fn snapshot(
         .execute(&mut *tx)
         .await?;
     let company = company(&mut tx, query.company_id).await?;
+    let company_periods = effective_competences(
+        &mut tx,
+        query.company_id,
+        Some(&query.first),
+        Some(&query.last),
+    )
+    .await?;
     let registrations = sqlx::query_as::<_, Registered>(
         "SELECT p.cpf,p.name,r.id,r.matricula,r.admission::text,r.termination::text,
              coalesce(s.status,'undefined') AS status
@@ -152,13 +178,12 @@ pub(super) async fn snapshot(
     if pending.len() > 10000 {
         return Err(Problem::too_large());
     }
-    let mut sources = provenance(&mut tx, query, &eligible).await?;
-    let more_sources = sources.len() > 100;
-    sources.truncate(100);
+    let detail = worker_detail(&mut tx, query, &eligible).await?;
     tx.commit().await?;
     Ok((
         Dataset {
             company,
+            company_periods,
             catalogs,
             registrations: registrations
                 .into_iter()
@@ -198,8 +223,7 @@ pub(super) async fn snapshot(
                 .map(|(cpf, name, period)| Pending { cpf, name, period })
                 .collect(),
         },
-        sources,
-        more_sources,
+        detail,
     ))
 }
 
@@ -323,13 +347,27 @@ async fn reporting_rules(
     ))
 }
 
-async fn provenance(
+#[derive(FromRow)]
+struct OriginalRow {
+    xml_hash: String,
+    competence: String,
+    period: String,
+    matricula: Option<String>,
+    code: String,
+    rubric_table: String,
+    quantity: Option<Decimal>,
+    amount: Decimal,
+    factor: Option<Decimal>,
+    natures: sqlx::types::Json<Vec<String>>,
+}
+
+async fn worker_detail(
     conn: &mut PgConnection,
     query: &Query,
     eligible: &Option<Vec<i64>>,
-) -> Result<Vec<Source>> {
+) -> Result<WorkerDetailData> {
     let Some(worker) = &query.worker else {
-        return Ok(Vec::new());
+        return Ok(WorkerDetailData::default());
     };
     let (id, matricula, unresolved, source_group) = match &worker.contract {
         Some(ContractKey::Registered(id)) => (Some(*id), None, false, None),
@@ -337,22 +375,19 @@ async fn provenance(
         Some(ContractKey::SourceGroup(group)) => (None, None, true, Some(group.as_str())),
         None => (None, None, false, None),
     };
-    let rows: Vec<(Option<String>, Option<String>, String, Option<String>)> = sqlx::query_as(
-        "WITH sources AS (
-          SELECT DISTINCT e.xml_hash,e.competence FROM esocial.effective_remuneration e
-          WHERE e.company_id=$1 AND e.assessment='1' AND e.period_kind='monthly'
+    let originals = sqlx::query_as::<_, OriginalRow>(
+        "SELECT e.xml_hash,e.competence,e.period,e.matricula,e.code,e.rubric_table,
+            e.quantity,e.amount,e.factor,e.natures
+         FROM esocial.effective_remuneration e LEFT JOIN core.people p ON p.id=e.person_id
+         WHERE e.company_id=$1 AND e.assessment='1' AND e.period_kind='monthly'
           AND e.competence BETWEEN $2 AND $3 AND e.period BETWEEN $2 AND $3 AND e.cpf=$4
           AND ($5::bigint IS NULL OR e.relationship_id=$5)
           AND (NOT $6 OR (e.relationship_id IS NULL AND e.matricula IS NOT DISTINCT FROM $7))
           AND ($8='' OR strpos(lower(e.matricula),$8)>0)
           AND ($9::bigint[] IS NULL OR e.relationship_id=ANY($9))
           AND ($10::text IS NULL OR (e.xml_hash||':'||e.declaration_group)=$10)
-          ORDER BY e.competence,e.xml_hash LIMIT 101
-        ) SELECT e.header->>'event_id',e.header->>'receipt',s.competence,source.import_id::text
-          FROM sources s JOIN esocial.remuneration_events e ON e.xml_hash=s.xml_hash
-          LEFT JOIN LATERAL (SELECT import_id FROM esocial.finalized_event_sources f
-          WHERE f.xml_hash=s.xml_hash ORDER BY import_id LIMIT 1) source ON true
-          ORDER BY s.competence,s.xml_hash",
+          AND ($11='' OR strpos(lower(p.name),$11)>0)
+          ORDER BY e.period,e.xml_hash,e.ordinal LIMIT $12",
     )
     .bind(query.company_id)
     .bind(&query.first)
@@ -364,15 +399,55 @@ async fn provenance(
     .bind(&query.matricula)
     .bind(eligible)
     .bind(source_group)
+    .bind(&query.name)
+    .bind(MAX_ITEMS + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    if originals.len() as i64 > MAX_ITEMS {
+        return Err(Problem::too_large());
+    }
+
+    let events: std::collections::BTreeSet<_> = originals
+        .iter()
+        .map(|row| (row.competence.as_str(), row.xml_hash.as_str()))
+        .collect();
+    let more_sources = events.len() > 100;
+    let hashes: Vec<_> = events.into_iter().take(100).map(|(_, hash)| hash).collect();
+    let rows: Vec<(Option<String>, Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT e.header->>'event_id',e.header->>'receipt',e.competence,source.import_id::text
+         FROM esocial.remuneration_events e
+         LEFT JOIN LATERAL (SELECT import_id FROM esocial.finalized_event_sources f
+            WHERE f.xml_hash=e.xml_hash ORDER BY import_id LIMIT 1) source ON true
+         WHERE e.xml_hash=ANY($1::text[]) ORDER BY e.competence,e.xml_hash",
+    )
+    .bind(hashes)
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(event_id, receipt, period, import_id)| Source {
-            event_id,
-            receipt,
-            period,
-            import_id,
-        })
-        .collect())
+    Ok(WorkerDetailData {
+        sources: rows
+            .into_iter()
+            .map(|(event_id, receipt, period, import_id)| Source {
+                event_id,
+                receipt,
+                period,
+                import_id,
+            })
+            .collect(),
+        more_sources,
+        original_items: originals
+            .into_iter()
+            .map(|row| OriginalItem {
+                period: row.period,
+                rubric: RubricKey {
+                    code: row.code,
+                    table: Some(row.rubric_table),
+                },
+                matricula: row.matricula,
+                quantity: row.quantity,
+                amount: row.amount,
+                factor: row.factor,
+                natures: row.natures.0,
+            })
+            .collect(),
+    })
 }

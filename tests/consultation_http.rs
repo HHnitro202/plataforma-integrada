@@ -183,6 +183,8 @@ async fn reports_use_published_company_data_without_source_files() {
     };
     let result = report(&app, &query).await;
     assert_eq!(result.periods, ["2025-06", "2025-07", "2025-08"]);
+    assert_eq!(result.company_periods, ["2025-06", "2025-08"]);
+    assert_eq!(result.monthly_divisor, 3);
     let totals = result.totals.unwrap();
     assert_eq!(totals.value, Decimal::new(3044, 2));
     assert_eq!(totals.hours, Decimal::new(225, 2));
@@ -213,6 +215,12 @@ async fn reports_use_published_company_data_without_source_files() {
     let detail = report(&app, &query).await.detail.unwrap();
     assert_eq!(detail.worker.matriculas, ["001-A", "002"]);
     assert_eq!(detail.lines.len(), 2);
+    assert_eq!(detail.profile_months.len(), 3);
+    assert!(detail.original_items.len() > detail.lines.len());
+    assert!(detail.profile_months[1]
+        .rubrics
+        .iter()
+        .all(|line| line.figures.is_none()));
     assert!(detail.lines[0].missing_quantity);
     assert_eq!(detail.lines[0].raw_quantity, Some(Decimal::new(225, 2)));
     assert_eq!(detail.sources.len(), 2);

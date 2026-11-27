@@ -372,9 +372,19 @@ In **Importar rubricas de arquivo**, download the CSV template. Upload a UTF-8 C
 
 For any competence, temporary report switches take precedence over company exceptions, followed by the selected shared profile. Within each level an exact rubric table takes precedence over a generic table. Any rule without both decisions remains unclassified. The diagnostic **Perfil da planilha de referência** is explicitly selected and uses its own seven-code profile. Its default additional percentage is 4.5%. Company-profile reports can also use an entered percentage. Both apply the percentage to accumulated considered value. Reports use published data and can be recalculated after saving rules without processing the original files again.
 
-Select **Meses decorridos** for the default average divisor. December 2025 to September 2026 includes ten competences and divides by nine. **Meses do calendário, inclusive** divides the same interval by ten. Both methods divide a single month by one. The report shows the method and divisor, monthly averages for workers and rubrics, and coverage warnings for partial results. A dash denotes missing effective remuneration, and partial hours reflect known quantities. The **Totais mensais**, **Totais por rubrica** and **Percentual** views use the same reporting service.
+The default **Meses do calendário, inclusive** counts both endpoints in the divisor. January to September covers nine competences, and December to September covers ten. Select **Meses decorridos** in **Filtros avançados** to divide December to September by nine. Both methods divide a single month by one and both include the selected endpoints in remuneration totals. The applied filters show company-wide payroll availability. In worker details, an absent rubric in a covered month shows zero. A month without effective remuneration shows a dash. Expand **Ver todos os itens originais** to see individual source items, even those outside the profile.
 
 Historical consultation starts with all current employment statuses. Use **Filtros avançados** to explicitly limit the report by current status. **Limpar filtros** restores the defaults for the selected company and period, and **Filtros aplicados** describes the displayed result. Review uncovered rubrics by code, table and competence in **Rubricas a revisar**. Worker details distinguish months outside known relationships from expected remuneration gaps.
+
+To compare the published consultation with the private workbook, run the local, read-only check with the runtime database account.
+
+```bash
+ESOCIAL_REFERENCE_XLSX=fixtures/private/referencia.xlsx \
+ESOCIAL_REFERENCE_COMPANY_ID=YOUR_COMPANY_ID \
+cargo test --locked -p platform-web --features ssr --lib compare_private_reference_workbook -- --ignored --nocapture
+```
+
+The check reads worker worksheets with **Competência**, **Código**, **Quantidade original**, **Valor original**, **Horas consideradas** and **Valor considerado** headers, including common aliases. Save the workbook with calculated cells before running the check. A worker sheet can identify its CPF in a column or a labeled cell. If the workbook omits CPFs, set `ESOCIAL_REFERENCE_SHEET_MAP` to a local tab-separated file containing the one-based workbook sheet number and CPF on each line. Keep that mapping under the ignored `fixtures/` directory. The check compares original and considered values and quantities by row, and derives monthly, worker and company totals and the percentage from the workbook cells. `ESOCIAL_REFERENCE_RATE` optionally overrides the fraction of 0.045. Mismatches are reported by worksheet number, row, competence and metric.
 
 For SQL integration checks, point `CONSULTATION_TEST_URL` and `CONSULTATION_TEST_OWNER` at an empty disposable PostgreSQL database named with the `consultation_test` prefix and apply the migrations as its owner.
 
