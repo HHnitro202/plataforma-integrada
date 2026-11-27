@@ -35,7 +35,8 @@ chrono = { version = "0.4", default-features = false, features = ["std"], option
 wasm-bindgen = { version = "0.2", optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"], optional = true }
-web-sys = { version = "0.3", features = ["Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "File", "FileList", "FormData", "HtmlFormElement", "HtmlSelectElement"], optional = true }
+web-sys = { version = "0.3", features = ["Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "File", "FileList", "FormData", "HtmlFormElement", "HtmlSelectElement", "HtmlAnchorElement", "Url"], optional = true }
+rust_xlsxwriter = { version = "0.104", default-features = false, optional = true }
 
 [dev-dependencies]
 calamine = { version = "0.38", features = ["dates"] }
@@ -45,7 +46,7 @@ zip = { version = "2.4", default-features = false }
 
 [features]
 default = []
-ssr = ["dep:axum", "dep:futures-util", "dep:memchr", "dep:multer", "dep:leptos_axum", "dep:tokio", "dep:sqlx", "dep:anyhow", "dep:dotenvy", "dep:serde_json", "dep:rustix", "dep:sha2", "module-esocial/processing", "module-esocial/registry-xlsx", "dep:uuid", "dep:chrono", "leptos/ssr", "leptos_meta/ssr", "leptos_router/ssr"]
+ssr = ["dep:rust_xlsxwriter", "dep:axum", "dep:futures-util", "dep:memchr", "dep:multer", "dep:leptos_axum", "dep:tokio", "dep:sqlx", "dep:anyhow", "dep:dotenvy", "dep:serde_json", "dep:rustix", "dep:sha2", "module-esocial/processing", "module-esocial/registry-xlsx", "dep:uuid", "dep:chrono", "leptos/ssr", "leptos_meta/ssr", "leptos_router/ssr"]
 hydrate = ["leptos/hydrate", "dep:wasm-bindgen", "dep:console_error_panic_hook", "dep:gloo-net", "dep:web-sys"]
 
 [profile.wasm-release]

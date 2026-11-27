@@ -89,11 +89,37 @@ pub(super) struct WorkerDetailData {
     pub original_items: Vec<OriginalItem>,
 }
 
+pub(super) struct CompanyRegistration {
+    pub employer_kind: Option<String>,
+    pub employer_number: Option<String>,
+    pub cnpj: Option<String>,
+    pub establishments: Vec<String>,
+}
+
 pub(super) async fn snapshot(
     pool: &PgPool,
     query: &Query,
     periods: &[String],
 ) -> Result<(Dataset, WorkerDetailData)> {
+    let (input, detail, _) = reporting_snapshot(pool, query, periods, false).await?;
+    Ok((input, detail))
+}
+
+pub(super) async fn export_snapshot(
+    pool: &PgPool,
+    query: &Query,
+    periods: &[String],
+) -> Result<(Dataset, CompanyRegistration)> {
+    let (input, _, registration) = reporting_snapshot(pool, query, periods, true).await?;
+    Ok((input, registration.ok_or_else(Problem::missing)?))
+}
+
+async fn reporting_snapshot(
+    pool: &PgPool,
+    query: &Query,
+    periods: &[String],
+    for_export: bool,
+) -> Result<(Dataset, WorkerDetailData, Option<CompanyRegistration>)> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -102,6 +128,31 @@ pub(super) async fn snapshot(
         .execute(&mut *tx)
         .await?;
     let company = company(&mut tx, query.company_id).await?;
+    let registration = if for_export {
+        let (employer_kind, employer_number, cnpj, establishments): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+        ) = sqlx::query_as(
+            "SELECT i.kind,i.number,c.tax_id,ARRAY(
+                 SELECT number FROM core.establishments e WHERE e.company_id=c.id AND e.kind='1'
+                 ORDER BY number LIMIT 1001
+             ) FROM core.companies c
+                LEFT JOIN core.company_identifiers i ON i.company_id=c.id WHERE c.id=$1",
+        )
+        .bind(query.company_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        Some(CompanyRegistration {
+            employer_kind,
+            employer_number,
+            cnpj,
+            establishments,
+        })
+    } else {
+        None
+    };
     let company_periods = effective_competences(
         &mut tx,
         query.company_id,
@@ -224,6 +275,7 @@ pub(super) async fn snapshot(
                 .collect(),
         },
         detail,
+        registration,
     ))
 }
 

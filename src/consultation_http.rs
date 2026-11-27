@@ -5,7 +5,7 @@ mod workbook_check;
 use crate::esocial_http::loopback_browser_request;
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -22,6 +22,7 @@ const PATH: &str = "/api/esocial/consulta";
 struct Service {
     pool: PgPool,
     capacity: Arc<Semaphore>,
+    export_capacity: Arc<Semaphore>,
 }
 
 pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
@@ -29,11 +30,13 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
         .route("/api/esocial/consulta/empresas", get(companies))
         .route("/api/esocial/consulta/competencias", post(competences))
         .route(PATH, post(report))
+        .route("/api/esocial/consulta/exportar/xlsx", post(export_xlsx))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .route_layer(middleware::from_fn(loopback_browser_request))
         .with_state(Arc::new(Service {
             pool,
             capacity: Arc::new(Semaphore::new(3)),
+            export_capacity: Arc::new(Semaphore::new(1)),
         }))
 }
 
@@ -95,6 +98,72 @@ async fn report(
     .await
     .map_err(|_| Problem::unavailable())??;
     Ok(Json(result))
+}
+
+async fn export_xlsx(
+    State(service): State<Arc<Service>>,
+    data: Result<Json<Query>, JsonRejection>,
+) -> Result<Response, Problem> {
+    let Json(mut query) = data.map_err(Problem::json)?;
+    query.page = 1;
+    query.worker = None;
+    let periods = validate(&mut query)?;
+    let permit = service
+        .export_capacity
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            Problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Já há uma exportação em andamento. Tente novamente.",
+            )
+        })?;
+    let (input, registration) =
+        repository::export_snapshot(&service.pool, &query, &periods).await?;
+    let filename = format!(
+        "horas-extras-empresa-{}-{}-{}.xlsx",
+        query.company_id, query.first, query.last
+    );
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let bytes = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let report = calculate_all(&query, periods, input)?;
+        let metadata = crate::consultation_export::Metadata {
+            timestamp,
+            employer_kind: registration.employer_kind,
+            employer_number: registration.employer_number,
+            cnpj: registration.cnpj,
+            establishments: registration.establishments,
+        };
+        crate::consultation_export::xlsx(&query, &report, metadata)
+    })
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .map_err(|error| {
+        if error.is::<crate::consultation_export::ExportLimit>() || error.is::<TooManyRubrics>() {
+            Problem::input("A exportação é grande demais. Reduza o período ou aplique filtros.")
+        } else {
+            Problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Não foi possível gerar uma planilha consistente com os totais desta consulta.",
+            )
+        }
+    })?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_owned(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 fn validate(query: &mut Query) -> Result<Vec<String>, Problem> {

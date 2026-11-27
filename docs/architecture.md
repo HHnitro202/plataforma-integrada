@@ -51,7 +51,9 @@ Monthly, annual and prior-period items are stored separately. Original quantitie
 
 The consultation repository reads monthly production remuneration, registries, historical company rules and provenance in a read-only repeatable-read PostgreSQL transaction. It aggregates normalized lines by worker, contract, period, table and code before passing them to the pure eSocial reporting service. Imports become visible together when publication commits. The consultation does not depend on original files, XML parsing or the import worker.
 
-The reporting service shares decimal inclusion and percentage arithmetic with the preview calculator. Its typed results preserve coverage and missing quantities. It supports paged worker rows with full filtered totals and an all-workers result for future export. Existing source provenance identifies the effective event and a completed import when available. The reference workbook remains a specification. Its profile is explicitly selected in the consultation.
+The reporting service shares decimal inclusion and percentage arithmetic with the preview calculator. Its typed results preserve coverage and missing quantities. It supplies paged worker rows and an all-workers result used by the XLSX export. Existing source provenance identifies the effective event and a completed import when available. The reference workbook remains a specification. Its profile is explicitly selected in the consultation.
+
+The export route uses the applied query and a fresh read-only snapshot. The server-only writer maps each source detail through its resolved rule identity and checks that every worker and month reproduces the report before writing formulas and cached values. Rubric switches are editable in the workbook. The export is limited by worker count and expanded grid rows, with one concurrent export per web process.
 
 Authenticated company access remains a deployment prerequisite. The current application protects report routes with its loopback and same-origin restriction. Worker details and provenance are resolved within the selected company and reporting interval.
 

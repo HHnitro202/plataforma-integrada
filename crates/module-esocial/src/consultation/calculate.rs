@@ -176,7 +176,7 @@ impl<'a> Rules<'a> {
         key: &RubricKey,
         period: &str,
         evidence: Option<&NatureEvidence>,
-    ) -> (Rubric, Option<RubricReview>) {
+    ) -> (Rubric, Option<RubricReview>, RubricKey) {
         let wildcard = RubricKey {
             code: key.code.clone(),
             table: None,
@@ -301,6 +301,11 @@ impl<'a> Rules<'a> {
                 scope,
             },
             reason,
+            if overrides.is_some() {
+                key.clone()
+            } else {
+                matching.map_or_else(|| key.clone(), |rule| rule.key.clone())
+            },
         )
     }
 }
@@ -449,6 +454,8 @@ fn average(figures: &Figures, divisor: u32, partial: bool) -> Result<MonthlyAver
 pub struct CompleteReport {
     pub summary: Report,
     pub worker_lines: BTreeMap<WorkerKey, Vec<DetailLine>>,
+    pub configured_rubrics: BTreeMap<String, Vec<Rubric>>,
+    pub rate: Option<Decimal>,
 }
 
 /// Return all filtered workers and their detail lines from the same snapshot for downstream reports.
@@ -528,7 +535,7 @@ fn report(
         }
     }
     let mut columns = BTreeSet::new();
-    let mut observed_flags = BTreeMap::<_, (Rubric, Option<RubricReview>)>::new();
+    let mut observed_flags = BTreeMap::new();
     for row in input.remuneration.into_iter().filter(matches_line) {
         let rubric = rules.observed_key(&row);
         let key = worker_key(
@@ -553,7 +560,7 @@ fn report(
         let month = group.months.entry(row.period.clone()).or_default();
         let Some(rubric) = rubric else { continue };
         let key = (rubric.clone(), row.period.clone());
-        let (flags, reason) = observed_flags
+        let (flags, reason, effective_rule) = observed_flags
             .entry(key.clone())
             .or_insert_with(|| rules.assess(&rubric, &row.period, evidence.get(&key)));
         if let Some(reason) = reason {
@@ -585,6 +592,7 @@ fn report(
                 .or_insert(DetailLine {
                     period: row.period,
                     rubric,
+                    effective_rule: Some(effective_rule.clone()),
                     description: flags.description.clone(),
                     raw_quantity: None,
                     raw_value: Decimal::ZERO,
@@ -828,8 +836,27 @@ fn report(
         .iter()
         .map(|(&index, figures)| Ok((index, average(figures, divisor, provisional)?)))
         .collect::<Result<_>>()?;
+    let configured_rubrics = if paginate {
+        BTreeMap::new()
+    } else {
+        periods
+            .iter()
+            .map(|period| {
+                let rubrics = configured_keys(&rules, period)
+                    .iter()
+                    .filter_map(|key| {
+                        let (rubric, _, effective_key) = rules.assess(key, period, None);
+                        (&effective_key == key).then_some(rubric)
+                    })
+                    .collect();
+                (period.clone(), rubrics)
+            })
+            .collect()
+    };
     Ok(CompleteReport {
         worker_lines,
+        configured_rubrics,
+        rate: rate(query),
         summary: Report {
             company: input.company,
             company_periods: input.company_periods,
@@ -873,6 +900,34 @@ fn report(
     })
 }
 
+fn configured_keys(rules: &Rules<'_>, period: &str) -> Vec<RubricKey> {
+    if rules.reference {
+        return REFERENCE_PROFILE
+            .iter()
+            .map(|rule| RubricKey {
+                code: rule.code.into(),
+                table: None,
+            })
+            .collect();
+    }
+    rules
+        .rules
+        .iter()
+        .filter_map(|(&key, versions)| {
+            versions
+                .iter()
+                .any(|rule| {
+                    applies(rule, period)
+                        && (rule.include_value.is_some() || rule.count_hours.is_some())
+                })
+                .then_some(key.clone())
+        })
+        .chain(rules.overrides.keys().map(|&key| key.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn profile_months(
     rules: &Rules<'_>,
     months: &[Month],
@@ -889,30 +944,7 @@ fn profile_months(
         .iter()
         .map(|month| {
             let period = month.period.as_str();
-            let keys: BTreeSet<_> = if rules.reference {
-                REFERENCE_PROFILE
-                    .iter()
-                    .map(|rule| RubricKey {
-                        code: rule.code.into(),
-                        table: None,
-                    })
-                    .collect()
-            } else {
-                rules
-                    .rules
-                    .iter()
-                    .filter_map(|(&key, versions)| {
-                        versions
-                            .iter()
-                            .any(|rule| {
-                                applies(rule, period)
-                                    && (rule.include_value.is_some() || rule.count_hours.is_some())
-                            })
-                            .then_some(key.clone())
-                    })
-                    .chain(rules.overrides.keys().map(|&key| key.clone()))
-                    .collect()
-            };
+            let keys = configured_keys(rules, period);
             let mut rubrics: BTreeMap<_, _> = keys
                 .into_iter()
                 .map(|key| {

@@ -4,6 +4,8 @@ pub mod app;
 #[cfg(feature = "ssr")]
 mod config;
 #[cfg(feature = "ssr")]
+mod consultation_export;
+#[cfg(feature = "ssr")]
 pub mod consultation_http;
 mod consultation_page;
 #[cfg(feature = "ssr")]

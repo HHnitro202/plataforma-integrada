@@ -266,6 +266,8 @@ pub struct Worker {
 pub struct DetailLine {
     pub period: String,
     pub rubric: RubricKey,
+    #[serde(default)]
+    pub effective_rule: Option<RubricKey>,
     pub description: String,
     pub raw_quantity: Option<Decimal>,
     pub raw_value: Decimal,

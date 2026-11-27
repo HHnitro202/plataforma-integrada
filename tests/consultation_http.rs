@@ -5,6 +5,7 @@ use axum::{
     http::{Request, StatusCode},
     Router,
 };
+use calamine::{open_workbook_from_rs, DataType, Reader, Xlsx};
 use module_esocial::{consultation::*, model::Decimal, registry::Status};
 use serde_json::{json, Value};
 use sqlx::{
@@ -206,6 +207,63 @@ async fn reports_use_published_company_data_without_source_files() {
         .any(|worker| worker.unresolved_identity));
     assert!(result.workers.iter().any(|worker| worker.totals.is_none()));
     assert!(result.columns[0].mixed);
+
+    let export = |origin: Option<&str>, query: &Query| {
+        let mut request = Request::post(format!("{PATH}/exportar/xlsx"))
+            .header("host", "localhost")
+            .header("x-esocial-request", "1")
+            .header("content-type", "application/json");
+        if let Some(origin) = origin {
+            request = request
+                .header("origin", origin)
+                .header("sec-fetch-site", "cross-site");
+        }
+        request
+            .body(Body::from(serde_json::to_vec(query).unwrap()))
+            .unwrap()
+    };
+    let mut pagination = query.clone();
+    pagination.page = 200;
+    pagination.worker = Some(WorkerKey {
+        cpf: "invalid detail key".into(),
+        contract: None,
+    });
+    let response = app
+        .clone()
+        .oneshot(export(None, &pagination))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename=\"horas-extras-empresa-1-2025-06-2025-08.xlsx\""
+    );
+    let bytes = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let mut book: Xlsx<_> = open_workbook_from_rs(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(book.sheet_names().len(), result.worker_count + 5);
+    let totals = book.worksheet_range("Totais").unwrap();
+    let last = totals.rows().last().unwrap();
+    assert_eq!(last[6].as_f64(), Some(30.44));
+    assert_eq!(last[7].as_f64(), Some(2.25));
+    assert_eq!(last[8].as_f64(), Some(3.0));
+    let blocked = app
+        .clone()
+        .oneshot(export(Some("https://example.invalid"), &query))
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    pagination.last = "2025-05".into();
+    let invalid = app
+        .clone()
+        .oneshot(export(None, &pagination))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 
     query.cpf = "012.345.678-90".into();
     query.worker = Some(WorkerKey {

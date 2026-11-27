@@ -9,7 +9,7 @@ Initial source for the unified accounting platform. Application code is Rust: Le
 - Atomic `system.probe` job and unattended worker; real payroll job handlers, retries and leases are future work.
 - Read-only nested ZIP/XML inventory command. It does not import personal data, validate eSocial signatures or acceptance, resolve receipts/retifications/exclusions, or calculate overtime.
 - No authentication or production access controls yet. Web server refuses non-loopback binds. Do not reverse-proxy it, expose it to a LAN, or store payroll data in this development database.
-- No XLSX generator yet. The reference workbook is a required acceptance target for the next module milestone.
+- Overtime consultation exports an XLSX with editable rubric switches, worker worksheets, totals, and the applied reporting query.
 - **Build status:** source prepared and static checks performed; no Rust toolchain, PostgreSQL server, or external dependency download was available in the authoring environment. Rust tests, WASM build, SQL execution and live services remain unverified. No Cargo.lock is included because dependencies could not be resolved. Generate and commit it on the first successful build.
 - The confidential source ZIP and reference XLSX are deliberately not bundled. Keep them out of version control.
 
@@ -256,7 +256,7 @@ Copy backups to protected independent storage and test restoration to a separate
 1. Authentication (Argon2id, secure sessions, CSRF, rate limiting) and company-scoped permissions on every operation; HTTPS. Add audit log and dedicated worker credentials.
 2. Central company/establishment registry, mapping of eSocial employer registration to the correct company.
 3. Persistent eSocial ingestion: event ID + employer + receipt identity, acceptance status, exact retification/exclusion chains, duplicate handling and missing-event diagnostics. Separate monthly/annual payroll, preserve historical rubrics and quantities; validate actual units. Add transactionality, leases, retries and idempotency to real jobs.
-4. Reference XLSX export: dynamic rubric switches, employee tabs, Totais, Totais por rubrica, Percentual 4,5%, Leia-me; editable formulas, missing month diagnostics and audited source values. No payroll average rules should be presumed legally appropriate without validation. The previous reference reconciliation target is Jan-Sep 2026, 5,691.97 h and R$ 242,408.28 under its seven-rubric configuration; verify independently before shipping.
+4. Reference XLSX export covers the overtime report. Statutory payroll average methodologies remain separate.
 5. Unattended imports and office-wide deployment, then progressive integration of other business modules.
 
 ## Documentation links
@@ -376,6 +376,8 @@ The default **Meses do calendário, inclusive** counts both endpoints in the div
 
 Historical consultation starts with all current employment statuses. Use **Filtros avançados** to explicitly limit the report by current status. **Limpar filtros** restores the defaults for the selected company and period, and **Filtros aplicados** describes the displayed result. Review uncovered rubrics by code, table and competence in **Rubricas a revisar**. Worker details distinguish months outside known relationships from expected remuneration gaps.
 
+Use **Exportar XLSX** on a result to download all workers matching its applied filters. The export reads a fresh, read-only database snapshot and records the interval, coverage, exact submitted filters, and generation time in **Leia-me**. Original values and quantities remain numeric, identifier cells remain text, and **Rubricas** controls the worksheet formulas. **Percentual** uses the accumulated monetary value. A worker worksheet's **Cobertura** column identifies zero-filled rows and missing source data. The export runs on the server and builds the attachment in memory. Keep downloaded files under the ignored `fixtures/` directory when using them for local comparisons.
+
 To compare the published consultation with the private workbook, run the local, read-only check with the runtime database account.
 
 ```bash
@@ -384,7 +386,9 @@ ESOCIAL_REFERENCE_COMPANY_ID=YOUR_COMPANY_ID \
 cargo test --locked -p platform-web --features ssr --lib compare_private_reference_workbook -- --ignored --nocapture
 ```
 
-The check reads worker worksheets with **Competência**, **Código**, **Quantidade original**, **Valor original**, **Horas consideradas** and **Valor considerado** headers, including common aliases. Save the workbook with calculated cells before running the check. A worker sheet can identify its CPF in a column or a labeled cell. If the workbook omits CPFs, set `ESOCIAL_REFERENCE_SHEET_MAP` to a local tab-separated file containing the one-based workbook sheet number and CPF on each line. Keep that mapping under the ignored `fixtures/` directory. The check compares original and considered values and quantities by row, and derives monthly, worker and company totals and the percentage from the workbook cells. `ESOCIAL_REFERENCE_RATE` optionally overrides the fraction of 0.045. Mismatches are reported by worksheet number, row, competence and metric.
+The check recognizes the reference headers **Competência**, **Cód. rubrica**, **Horas**, **Valor (R$)**, **Valor considerado (R$)** and **Horas consideradas**, including common aliases. Save the workbook with calculated cells before running the check. A worker sheet can identify its CPF in a column or a labeled cell. If the workbook omits CPFs, set `ESOCIAL_REFERENCE_SHEET_MAP` to a local tab-separated file containing the one-based workbook sheet number and CPF on each line. Keep that mapping under the ignored `fixtures/` directory.
+
+The default comparison uses the reference profile. Set `ESOCIAL_REFERENCE_MODE=company` to use the persistent company rules. The optional `ESOCIAL_REFERENCE_CATALOG_ID` and `ESOCIAL_REFERENCE_PROFILE_ID` mirror the explicit consultation filters. Set `ESOCIAL_EXPORTED_XLSX` to a downloaded workbook to compare both files directly without a database connection. Use equivalent intervals, rates, filters and CPF grouping for a reference comparison. `ESOCIAL_REFERENCE_RATE` optionally overrides the fraction of 0.045 in database mode. Differences include worksheet and row locations, expected and actual numbers, and the difference. Formula and numeric issues are separated from coverage and layout notes. The checker reports unrecognized worker worksheets explicitly and identifies consolidated layouts it cannot compare.
 
 For SQL integration checks, point `CONSULTATION_TEST_URL` and `CONSULTATION_TEST_OWNER` at an empty disposable PostgreSQL database named with the `consultation_test` prefix and apply the migrations as its owner.
 

@@ -779,6 +779,61 @@ pub(crate) mod api {
     pub async fn post<T: DeserializeOwned>(url: &str, data: &impl Serialize) -> Result<T, String> {
         send(session(Request::post(url)), data).await
     }
+    pub async fn download(url: &str, data: &impl Serialize) -> Result<(), String> {
+        use wasm_bindgen::JsCast;
+        let unavailable = || "Não foi possível baixar a planilha.".to_owned();
+        let response = session(Request::post(url))
+            .json(data)
+            .map_err(|_| unavailable())?
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        let response = check(response).await?;
+        let filename = response
+            .headers()
+            .get("content-disposition")
+            .and_then(|header| {
+                header
+                    .split_once("filename=")
+                    .map(|(_, name)| name.trim_matches('"').to_owned())
+            })
+            .filter(|name| {
+                name.ends_with(".xlsx")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .unwrap_or_else(|| "horas-extras.xlsx".into());
+        let bytes = response.binary().await.map_err(|_| unavailable())?;
+        let buffer = leptos::web_sys::js_sys::Uint8Array::from(bytes.as_slice());
+        let parts = leptos::web_sys::js_sys::Array::new();
+        parts.push(&buffer);
+        let blob = web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(|_| unavailable())?;
+        let document = leptos::prelude::document();
+        let anchor = document
+            .create_element("a")
+            .map_err(|_| unavailable())?
+            .dyn_into::<web_sys::HtmlAnchorElement>()
+            .map_err(|_| unavailable())?;
+        let body = document.body().ok_or_else(unavailable)?;
+        let link = web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| unavailable())?;
+        anchor.set_href(&link);
+        anchor.set_download(&filename);
+        if body.append_child(&anchor).is_err() {
+            let _ = web_sys::Url::revoke_object_url(&link);
+            return Err(unavailable());
+        }
+        anchor.click();
+        anchor.remove();
+        leptos::prelude::set_timeout(
+            move || {
+                let _ = web_sys::Url::revoke_object_url(&link);
+            },
+            std::time::Duration::from_secs(30),
+        );
+        Ok(())
+    }
+
     pub async fn put<T: DeserializeOwned>(url: &str, data: &impl Serialize) -> Result<T, String> {
         send(session(Request::put(url)), data).await
     }

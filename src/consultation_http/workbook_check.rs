@@ -4,7 +4,11 @@ use anyhow::{ensure, Context, Result};
 use calamine::{open_workbook, Data, DataType, Reader, Xlsx};
 use module_esocial::{consultation::*, model::Decimal};
 use platform_core::identifier::IdentifierKind;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+mod workbook_summary;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Cells {
@@ -17,17 +21,26 @@ struct Cells {
 #[derive(Default)]
 struct WorkerSheet {
     number: usize,
+    name: String,
     rows: BTreeMap<(String, String), (usize, Cells)>,
     subtotals: BTreeMap<String, (usize, [Decimal; 2])>,
     accumulated: Option<(usize, [Decimal; 2])>,
+    coverage: BTreeMap<(String, String), BTreeSet<String>>,
+    considered_cells: Vec<(u32, u32)>,
 }
 
-type Workbook = BTreeMap<String, WorkerSheet>;
+struct Workbook {
+    workers: BTreeMap<String, WorkerSheet>,
+    summary: workbook_summary::Summaries,
+    formulas: Vec<String>,
+}
 
 fn header(cell: &Data) -> String {
     cell.as_string()
         .unwrap_or_default()
         .to_lowercase()
+        .replace(['(', ')', '.'], " ")
+        .replace("r$", " ")
         .chars()
         .map(|c| match c {
             'á' | 'ã' | 'â' | 'à' => 'a',
@@ -53,15 +66,25 @@ fn columns(row: &[Data]) -> Option<[usize; 6]> {
     };
     Some([
         position(&["competencia", "mes", "periodo", "perapur"])?,
-        position(&["codigo", "codigo da rubrica", "codrubr", "rubrica"])?,
+        position(&[
+            "codigo",
+            "codigo da rubrica",
+            "codigo rubrica",
+            "cod rubrica",
+            "cod da rubrica",
+            "codrubr",
+            "rubrica",
+        ])?,
         position(&[
             "quantidade original",
             "quantidade bruta",
             "qtdrubr",
             "qtd original",
             "horas originais",
+            "horas",
+            "qtd",
         ])?,
-        position(&["valor original", "valor bruto", "vrrubr"])?,
+        position(&["valor original", "valor bruto", "vrrubr", "valor"])?,
         position(&[
             "horas consideradas",
             "quantidade considerada",
@@ -145,6 +168,13 @@ fn worker_sheet(
         return Ok(None);
     };
     let cpf_column = rows[index].iter().position(|cell| header(cell) == "cpf");
+    let table_column = rows[index]
+        .iter()
+        .position(|cell| matches!(header(cell).as_str(), "tabela" | "tabela da rubrica"));
+    let coverage_column = rows[index]
+        .iter()
+        .position(|cell| header(cell) == "cobertura");
+    let mut identities = BTreeSet::new();
     let mut cpf = worker_identity(&rows[..index], mapped);
     let mut sheet = WorkerSheet {
         number,
@@ -157,10 +187,19 @@ fn worker_sheet(
         let read = |cell| number_cell(cell, number, row_number);
         let code_label = header(&code);
         let period_label = header(&period);
+        let description_label = row
+            .iter()
+            .take(3)
+            .map(header)
+            .find(|text| text.starts_with("subtotal") || text.starts_with("total"));
+        let total_kind = description_label.as_deref().unwrap_or("");
         let total_label = |label: &str| {
             label == "total" || label.starts_with("total ") || label.starts_with("subtotal")
         };
-        if total_label(&code_label) || total_label(&period_label) {
+        if total_label(&code_label)
+            || total_label(&period_label)
+            || (matches!(code, Data::Empty) && total_label(total_kind))
+        {
             let cached = [read(&value)?, read(&hours)?];
             if let [Some(value), Some(hours)] = cached {
                 if let Some(period) = month(&period) {
@@ -173,6 +212,7 @@ fn worker_sheet(
                     );
                 } else if !code_label.starts_with("subtotal")
                     && !period_label.starts_with("subtotal")
+                    && !total_kind.starts_with("subtotal")
                 {
                     ensure!(
                         sheet
@@ -215,12 +255,24 @@ fn worker_sheet(
                 "Missing considered value on sheet {number}, row {row_number}"
             ))?,
         };
+        let table = table_column
+            .and_then(|column| get(row, column).as_string())
+            .unwrap_or_default();
+        let key = (period.clone(), code.trim().to_owned());
         ensure!(
-            sheet
-                .rows
-                .insert((period, code.trim().to_owned()), (row_number, cells))
-                .is_none(),
-            "Duplicate competence and rubric on sheet {number}, row {row_number}"
+            identities.insert((key.clone(), table)),
+            "Duplicate competence and rubric identity on sheet {number}, row {row_number}"
+        );
+        let entry = sheet
+            .rows
+            .entry(key.clone())
+            .or_insert((row_number, Cells::default()));
+        entry.1.accumulate(cells);
+        if let Some(text) = coverage_column.and_then(|column| get(row, column).as_string()) {
+            sheet.coverage.entry(key).or_default().insert(text);
+        }
+        sheet.considered_cells.extend(
+            [indices[4], indices[5]].map(|column| ((row_number - 1) as u32, column as u32)),
         );
     }
     if sheet.rows.is_empty() {
@@ -234,21 +286,41 @@ fn worker_sheet(
     )))
 }
 
+impl Cells {
+    fn accumulate(&mut self, other: Self) {
+        if let Some(quantity) = other.original_quantity {
+            self.original_quantity = Some(self.original_quantity.unwrap_or_default() + quantity);
+        }
+        self.original_value += other.original_value;
+        self.hours += other.hours;
+        self.value += other.value;
+    }
+
+    fn detail(line: &DetailLine) -> Self {
+        Self {
+            original_quantity: line.raw_quantity,
+            original_value: line.raw_value,
+            hours: line.figures.hours,
+            value: line.figures.value,
+        }
+    }
+}
+
 fn number_cell(cell: &Data, sheet: usize, row: usize) -> Result<Option<Decimal>> {
     number(cell).with_context(|| format!("Invalid payroll cell on sheet {sheet}, row {row}"))
 }
 
-fn workbook(path: &Path, mapping: Option<&Path>) -> Result<Workbook> {
+fn workbook(path: &Path, mapping: Option<&Path>, generated: bool) -> Result<Workbook> {
     let file = std::fs::File::open(path)
         .map_err(|error| anyhow::anyhow!("Cannot open reference workbook: {}", error.kind()))?;
     ensure!(
-        file.metadata()?.len() <= 16 * 1024 * 1024,
-        "Reference workbook exceeds 16 MiB"
+        file.metadata()?.len() <= 32 * 1024 * 1024,
+        "Reference workbook exceeds 32 MiB"
     );
     let mut archive =
         zip::ZipArchive::new(file).context("Reference workbook is not a valid XLSX archive")?;
     ensure!(
-        archive.len() <= 512,
+        archive.len() <= 2_048,
         "Reference workbook contains too many package entries"
     );
     let mut expanded = 0_u64;
@@ -256,7 +328,7 @@ fn workbook(path: &Path, mapping: Option<&Path>) -> Result<Workbook> {
         expanded = expanded.saturating_add(archive.by_index_raw(index)?.size());
     }
     ensure!(
-        expanded <= 64 * 1024 * 1024,
+        expanded <= 256 * 1024 * 1024,
         "Reference workbook exceeds the expansion limit"
     );
     let mapping = mapping
@@ -287,31 +359,79 @@ fn workbook(path: &Path, mapping: Option<&Path>) -> Result<Workbook> {
     let mut xlsx: Xlsx<_> =
         open_workbook(path).map_err(|_| anyhow::anyhow!("Cannot read the reference XLSX"))?;
     let mut workers = BTreeMap::new();
+    let mut summary = workbook_summary::Summaries::default();
+    let mut formulas = Vec::new();
+    let mut consolidated = Vec::new();
     for (index, name) in xlsx.sheet_names().to_owned().iter().enumerate() {
         let number = index + 1;
+        let label = header(&Data::String(name.clone()));
+        if matches!(label.as_str(), "leia me" | "leia-me" | "rubricas") {
+            continue;
+        }
         let data = xlsx
             .worksheet_range(name)
             .map_err(|_| anyhow::anyhow!("Cannot read sheet {number}"))?;
         let offset = data.start().map_or(0, |(row, _)| row as usize);
         let rows = data.rows().collect::<Vec<_>>();
-        if let Some((cpf, sheet)) = worker_sheet(&rows, offset, number, ids.get(&number).copied())?
-        {
-            ensure!(
-                workers.insert(cpf, sheet).is_none(),
-                "Worker appears more than once at sheet {number}"
-            );
+        if let Some(kind) = workbook_summary::kind(&label) {
+            let formulas = if generated {
+                Some(xlsx.worksheet_formula(name).map_err(|_| {
+                    anyhow::anyhow!("Cannot read consolidated formulas on sheet {number}")
+                })?)
+            } else {
+                None
+            };
+            consolidated.push((kind, number, offset, data, formulas));
+            continue;
         }
+        let (cpf,mut sheet)=worker_sheet(&rows,offset,number,ids.get(&number).copied())?
+            .with_context(||format!("Unrecognized worker worksheet {number}; required detail headers or rows are missing"))?;
+        if generated {
+            let cached_formulas = xlsx
+                .worksheet_formula(name)
+                .map_err(|_| anyhow::anyhow!("Cannot read formulas on sheet {number}"))?;
+            for &cell in &sheet.considered_cells {
+                if cached_formulas.get_value(cell).is_none_or(String::is_empty) {
+                    formulas.push(format!(
+                        "Generated worker sheet {number}, row {} · formula missing in column {}",
+                        cell.0 + 1,
+                        cell.1 + 1
+                    ));
+                }
+            }
+        }
+        sheet.name = name.clone();
+        ensure!(
+            workers.insert(cpf, sheet).is_none(),
+            "Worker appears more than once at sheet {number}"
+        );
+    }
+    for (kind, number, offset, data, formulas) in consolidated {
+        workbook_summary::read(
+            kind,
+            number,
+            offset,
+            &data,
+            formulas.as_ref(),
+            &workers,
+            &mut summary,
+        )?;
     }
     ensure!(
         !workers.is_empty(),
         "No worker detail sheets with recognized headers were found"
     );
-    Ok(workers)
+    Ok(Workbook {
+        workers,
+        summary,
+        formulas,
+    })
 }
 
 #[derive(Default)]
 struct Comparison {
     differences: Vec<String>,
+    representation: Vec<String>,
     rows: usize,
 }
 
@@ -319,7 +439,11 @@ impl Comparison {
     fn metric(&mut self, where_: &str, field: &str, expected: Decimal, actual: Option<Decimal>) {
         // Cached formula results use Excel's binary number representation.
         if actual.map(|value| value.round_dp(8)) != Some(expected.round_dp(8)) {
-            self.differences.push(format!("{where_} · {field}"));
+            let actual_text = actual.map_or_else(|| "absent".into(), |value| value.to_string());
+            let delta = actual
+                .and_then(|value| value.checked_sub(expected))
+                .map_or_else(|| "—".into(), |value| value.to_string());
+            self.differences.push(format!("{where_} · {field} · expected {expected}, actual {actual_text}, difference {delta}"));
         }
     }
 
@@ -362,7 +486,11 @@ impl Comparison {
     }
 }
 
-fn compare(expected: &Workbook, actual: &CompleteReport, rate: Decimal) -> Comparison {
+fn compare(
+    expected: &BTreeMap<String, WorkerSheet>,
+    actual: &CompleteReport,
+    rate: Decimal,
+) -> Comparison {
     let mut check = Comparison::default();
     let report = &actual.summary;
     let workers: BTreeMap<_, _> = report
@@ -385,13 +513,19 @@ fn compare(expected: &Workbook, actual: &CompleteReport, rate: Decimal) -> Compa
                 .push(format!("{location} missing from consultation"));
             continue;
         };
-        let lines: BTreeMap<_, _> = actual
+        let mut lines = BTreeMap::<_, Cells>::new();
+        for line in actual
             .worker_lines
             .get(&worker.key)
             .into_iter()
             .flatten()
-            .map(|line| ((line.period.as_str(), line.rubric.code.as_str()), line))
-            .collect();
+            .filter(|line| line.scope != RubricScope::OutsideScope)
+        {
+            lines
+                .entry((line.period.as_str(), line.rubric.code.as_str()))
+                .or_default()
+                .accumulate(Cells::detail(line));
+        }
         for period in &report.periods {
             for code in &codes {
                 if !sheet.rows.contains_key(&(period.clone(), (*code).clone())) {
@@ -412,7 +546,7 @@ fn compare(expected: &Workbook, actual: &CompleteReport, rate: Decimal) -> Compa
                 continue;
             }
             let actual = lines.get(&(period.as_str(), code.as_str()));
-            let actual_quantity = actual.and_then(|line| line.raw_quantity);
+            let actual_quantity = actual.and_then(|line| line.original_quantity);
             if expected.original_quantity.is_some() || actual_quantity.is_some() {
                 // The workbook fills absent rubric quantities with zero on its comparison grid.
                 check.metric(
@@ -426,19 +560,19 @@ fn compare(expected: &Workbook, actual: &CompleteReport, rate: Decimal) -> Compa
                 &location,
                 "original value",
                 expected.original_value,
-                Some(actual.map_or(Decimal::ZERO, |line| line.raw_value)),
+                Some(actual.map_or(Decimal::ZERO, |line| line.original_value)),
             );
             check.metric(
                 &location,
                 "considered value",
                 expected.value,
-                Some(actual.map_or(Decimal::ZERO, |line| line.figures.value)),
+                Some(actual.map_or(Decimal::ZERO, |line| line.value)),
             );
             check.metric(
                 &location,
                 "considered hours",
                 expected.hours,
-                Some(actual.map_or(Decimal::ZERO, |line| line.figures.hours)),
+                Some(actual.map_or(Decimal::ZERO, |line| line.hours)),
             );
             let subtotal = subtotals.entry(period.as_str()).or_default();
             subtotal[0] += expected.value;
@@ -520,8 +654,19 @@ fn compare(expected: &Workbook, actual: &CompleteReport, rate: Decimal) -> Compa
 async fn compare_private_reference_workbook() -> Result<()> {
     let path = std::env::var_os("ESOCIAL_REFERENCE_XLSX").context("Set ESOCIAL_REFERENCE_XLSX")?;
     let mapping = std::env::var_os("ESOCIAL_REFERENCE_SHEET_MAP");
-    let expected = workbook(Path::new(&path), mapping.as_deref().map(Path::new))?;
+    let expected = workbook(Path::new(&path), mapping.as_deref().map(Path::new), false)?;
+    if let Some(exported) = std::env::var_os("ESOCIAL_EXPORTED_XLSX") {
+        let exported = workbook(Path::new(&exported), None, true)?;
+        return print_comparison(&expected, compare_workbooks(&expected, &exported));
+    }
+    let selected_profile =
+        std::env::var("ESOCIAL_REFERENCE_MODE").unwrap_or_else(|_| "reference".into());
+    ensure!(
+        matches!(selected_profile.as_str(), "reference" | "company"),
+        "Use reference or company for ESOCIAL_REFERENCE_MODE"
+    );
     let bounds = expected
+        .workers
         .values()
         .flat_map(|worker| worker.rows.keys().map(|(period, _)| period))
         .collect::<std::collections::BTreeSet<_>>();
@@ -536,7 +681,15 @@ async fn compare_private_reference_workbook() -> Result<()> {
             .parse()?,
         first: bounds.first().unwrap().to_string(),
         last: bounds.last().unwrap().to_string(),
-        reference_profile: true,
+        reference_profile: selected_profile == "reference",
+        catalog_id: std::env::var("ESOCIAL_REFERENCE_CATALOG_ID")
+            .ok()
+            .map(|id| id.parse())
+            .transpose()?,
+        profile_id: std::env::var("ESOCIAL_REFERENCE_PROFILE_ID")
+            .ok()
+            .map(|id| id.parse())
+            .transpose()?,
         rate: Some(rate),
         ..Query::default()
     };
@@ -546,21 +699,152 @@ async fn compare_private_reference_workbook() -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("Cannot read the reference company consultation"))?;
     let actual = calculate_all(&query, periods, dataset)?;
-    let check = compare(&expected, &actual, rate);
+    let mut check = compare(&expected.workers, &actual, rate);
+    let exported = crate::consultation_export::xlsx(
+        &query,
+        &actual,
+        crate::consultation_export::Metadata {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            employer_kind: None,
+            employer_number: None,
+            cnpj: None,
+            establishments: Vec::new(),
+        },
+    )?;
+    let mut file = tempfile::NamedTempFile::new()?;
+    use std::io::Write;
+    file.write_all(&exported)?;
+    let exported = workbook(file.path(), None, true)?;
+    workbook_summary::compare(&expected.summary, &exported.summary, &mut check);
+    check.differences.extend(exported.formulas);
+    print_comparison(&expected, check)
+}
+
+fn print_comparison(expected: &Workbook, check: Comparison) -> Result<()> {
     for difference in &check.differences {
-        eprintln!("{difference}");
+        eprintln!("Numerical or formula: {difference}");
     }
-    println!(
-        "Compared {} workers and {} detail rows. {} differences.",
-        expected.len(),
-        check.rows,
-        check.differences.len()
-    );
+    for difference in &check.representation {
+        eprintln!("Coverage or layout: {difference}");
+    }
+    println!("Compared {} workers and {} detail rows. {} numerical or formula differences. {} coverage or layout notes.",
+        expected.workers.len(),check.rows,check.differences.len(),check.representation.len());
     ensure!(
         check.differences.is_empty(),
         "Reference workbook differences detected"
     );
     Ok(())
+}
+
+fn compare_workbooks(expected: &Workbook, actual: &Workbook) -> Comparison {
+    let mut result = Comparison::default();
+    for (cpf, sheet) in &expected.workers {
+        let Some(other) = actual.workers.get(cpf) else {
+            result.differences.push(format!(
+                "Expected worker sheet {} missing from export",
+                sheet.number
+            ));
+            continue;
+        };
+        for ((period, code), (row, expected)) in &sheet.rows {
+            result.rows += 1;
+            let location = format!(
+                "Original sheet {}, row {row} · {period} · {code}",
+                sheet.number
+            );
+            let key = (period.clone(), code.clone());
+            let Some((actual_row, actual)) = other.rows.get(&key) else {
+                result.differences.push(format!(
+                    "{location} is missing in exported sheet {}",
+                    other.number
+                ));
+                continue;
+            };
+            let location = format!(
+                "{location} · exported sheet {}, row {actual_row}",
+                other.number
+            );
+            result.metric(
+                &location,
+                "original quantity",
+                expected.original_quantity.unwrap_or_default(),
+                Some(actual.original_quantity.unwrap_or_default()),
+            );
+            result.metric(
+                &location,
+                "original value",
+                expected.original_value,
+                Some(actual.original_value),
+            );
+            result.metric(
+                &location,
+                "considered value",
+                expected.value,
+                Some(actual.value),
+            );
+            result.metric(
+                &location,
+                "considered hours",
+                expected.hours,
+                Some(actual.hours),
+            );
+            if expected.original_quantity.is_none() != actual.original_quantity.is_none()
+                || sheet.coverage.get(&key) != other.coverage.get(&key)
+            {
+                result.representation.push(format!(
+                    "{location} · source coverage or blank quantity representation differs"
+                ));
+            }
+        }
+        for ((period, code), (row, _)) in &other.rows {
+            if !sheet.rows.contains_key(&(period.clone(), code.clone())) {
+                result.differences.push(format!(
+                    "Exported sheet {}, row {row} · unexpected {period} · {code}",
+                    other.number
+                ));
+            }
+        }
+        for (period, (row, figures)) in &sheet.subtotals {
+            let other_figures = other.subtotals.get(period).map(|(_, figures)| figures);
+            result.metric(
+                &format!("Original sheet {}, row {row} · {period}", sheet.number),
+                "subtotal value",
+                figures[0],
+                other_figures.map(|f| f[0]),
+            );
+            result.metric(
+                &format!("Original sheet {}, row {row} · {period}", sheet.number),
+                "subtotal hours",
+                figures[1],
+                other_figures.map(|f| f[1]),
+            );
+        }
+        if let Some((row, figures)) = sheet.accumulated {
+            let other_figures = other.accumulated.map(|(_, figures)| figures);
+            result.metric(
+                &format!("Original sheet {}, row {row}", sheet.number),
+                "accumulated value",
+                figures[0],
+                other_figures.map(|f| f[0]),
+            );
+            result.metric(
+                &format!("Original sheet {}, row {row}", sheet.number),
+                "accumulated hours",
+                figures[1],
+                other_figures.map(|f| f[1]),
+            );
+        }
+    }
+    for (cpf, sheet) in &actual.workers {
+        if !expected.workers.contains_key(cpf) {
+            result
+                .differences
+                .push(format!("Unexpected exported worker sheet {}", sheet.number));
+        }
+    }
+    workbook_summary::compare(&expected.summary, &actual.summary, &mut result);
+    result.differences.extend(actual.formulas.iter().cloned());
+    result
 }
 
 #[cfg(test)]
@@ -591,11 +875,11 @@ fn reads_fictional_xlsx_and_reports_individual_field_differences() -> Result<()>
         2,
         &[
             "Competência",
-            "Código",
-            "Quantidade original",
-            "Valor original",
+            "Cód.  rubrica",
+            "Horas",
+            "Valor (R$)",
             "Horas consideradas",
-            "Valor considerado",
+            "Valor considerado (R$)",
         ],
     );
     for (index, rule) in REFERENCE_PROFILE.iter().enumerate() {
@@ -614,7 +898,7 @@ fn reads_fictional_xlsx_and_reports_individual_field_differences() -> Result<()>
     sheet.push_str("</sheetData></worksheet>");
     let mut file = tempfile::NamedTempFile::new()?;
     file.write_all(&synthetic_xlsx::workbook(&sheet))?;
-    let expected = workbook(file.path(), None)?;
+    let expected = workbook(file.path(), None, false)?;
     let input = Dataset {
         company: CompanyOption {
             id: 1,
@@ -648,11 +932,11 @@ fn reads_fictional_xlsx_and_reports_individual_field_differences() -> Result<()>
         ..Query::default()
     };
     let actual = calculate_all(&query, vec!["2026-01".into()], input)?;
-    let check = compare(&expected, &actual, Decimal::new(45, 3));
+    let check = compare(&expected.workers, &actual, Decimal::new(45, 3));
     assert_eq!(check.rows, REFERENCE_PROFILE.len());
     assert_eq!(
         check.differences,
-        ["worker sheet 1, row 3 · 2026-01 · 42 · original value"]
+        ["worker sheet 1, row 3 · 2026-01 · 42 · original value · expected 2.60, actual 2.50, difference -0.10"]
     );
     Ok(())
 }

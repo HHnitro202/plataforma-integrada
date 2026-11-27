@@ -30,6 +30,7 @@ struct Screen {
     percentage: RwSignal<String>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    export_busy: RwSignal<bool>,
     report_request: RwSignal<u64>,
     period_request: RwSignal<u64>,
     report_failed: RwSignal<bool>,
@@ -62,6 +63,25 @@ impl Screen {
                 self.draft().as_ref() != Some(&filters)
             })
         })
+    }
+
+    fn export(self) {
+        browser_only! {
+            let Some(mut query)=self.applied.get_untracked() else {return;};
+            if self.export_busy.get_untracked() {return;}
+            query.page=1;
+            query.worker=None;
+            self.export_busy.set(true);
+            self.error.set(None);
+            leptos::task::spawn_local(async move {
+                let result=api::download("/api/esocial/consulta/exportar/xlsx",&query).await;
+                if self.export_busy.is_disposed() {return;}
+                self.export_busy.set(false);
+                if self.query.with_untracked(|draft|draft.company_id)==query.company_id {
+                    if let Err(error)=result {self.error.set(Some(error));}
+                }
+            });
+        }
     }
 
     fn consult(self) {
@@ -264,6 +284,7 @@ pub(crate) fn ConsultationPage() -> AnyView {
         percentage: RwSignal::new(String::new()),
         error: RwSignal::new(None),
         busy: RwSignal::new(false),
+        export_busy: RwSignal::new(false),
         report_request: RwSignal::new(0),
         period_request: RwSignal::new(0),
         report_failed: RwSignal::new(false),
@@ -678,7 +699,14 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
     let report = std::sync::Arc::new(report);
     view! {
         <section class="payroll-card registry-step">
-            <h2>{company}</h2>
+            <div class="section-head">
+                <h2>{company}</h2>
+                <button type="button" class="registry-secondary" disabled=move ||screen.export_busy.get()
+                    title="Exporta todos os resultados com os filtros aplicados"
+                    on:click=move |_|screen.export()>
+                    {move ||if screen.export_busy.get() {"Gerando XLSX…"} else {"Exportar XLSX"}}
+                </button>
+            </div>
             <div class="consultation-applied">
                 <strong>"Filtros aplicados"</strong>
                 {applied.as_ref().map(|query|view!{<p>{applied_filters(query)}</p>})}
