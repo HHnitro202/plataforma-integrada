@@ -194,6 +194,14 @@ code { padding: .15rem .3rem; border-radius: 4px; background: #edf2f8; white-spa
 .consultation-page .consultation-rules { margin-block: 1rem; }
 .consultation-page .consultation-rules summary { cursor: pointer; }
 .consultation-page .consultation-detail { margin-block: 1rem; }
+.consultation-filters, .consultation-applied {
+  border-block-start: 1px solid var(--line);
+  padding-block: .65rem;
+}
+.consultation-filters summary { cursor: pointer; width: fit-content; font-weight: 600; }
+.consultation-filters .payroll-fields { margin-top: .65rem; }
+.consultation-applied p { margin-block: .3rem; }
+.consultation-rules td .registry-secondary { margin-inline-start: .65rem; }
 
 .payroll-table td.ingest-outcome { white-space: normal; min-width: 17rem; text-align: left; }
 .ingest-outcome summary { cursor: pointer; }

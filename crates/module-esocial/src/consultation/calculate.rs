@@ -9,6 +9,7 @@ pub struct Registration {
     pub employment: Employment,
 }
 
+#[derive(Clone)]
 pub struct Remuneration {
     pub cpf: String,
     pub name: Option<String>,
@@ -21,6 +22,8 @@ pub struct Remuneration {
     pub quantity: Option<Decimal>,
     pub missing_quantity: bool,
     pub amount: Decimal,
+    pub natures: BTreeSet<String>,
+    pub nature_missing: bool,
 }
 
 pub struct Rule {
@@ -31,6 +34,7 @@ pub struct Rule {
     pub include_value: Option<bool>,
     pub count_hours: Option<bool>,
     pub company_exception: bool,
+    pub nature: Option<String>,
 }
 
 pub struct Pending {
@@ -68,10 +72,11 @@ struct Group {
     matriculas: BTreeSet<String>,
     employments: Vec<Employment>,
     months: BTreeMap<String, Figures>,
+    paid_relationships: BTreeMap<String, BTreeSet<i64>>,
     rubrics: BTreeMap<RubricKey, Figures>,
     detail: BTreeMap<(String, RubricKey), DetailLine>,
     unresolved: bool,
-    unclassified: bool,
+    reviews: BTreeSet<(RubricKey, RubricReview, String)>,
 }
 
 impl Figures {
@@ -115,10 +120,11 @@ struct Rules<'a> {
     rules: BTreeMap<&'a RubricKey, Vec<&'a Rule>>,
     overrides: BTreeMap<&'a RubricKey, &'a Inclusion>,
     reference: bool,
+    confirmed_periods: BTreeSet<&'a str>,
 }
 
 impl<'a> Rules<'a> {
-    fn new(query: &'a Query, available: &'a [Rule]) -> Self {
+    fn new(query: &'a Query, available: &'a [Rule], periods: &'a [String]) -> Self {
         let mut rules = BTreeMap::<_, Vec<_>>::new();
         for rule in available {
             rules.entry(&rule.key).or_default().push(rule);
@@ -136,6 +142,17 @@ impl<'a> Rules<'a> {
                 .map(|item| (&item.rubric, item))
                 .collect(),
             reference: query.reference_profile,
+            confirmed_periods: periods
+                .iter()
+                .map(String::as_str)
+                .filter(|period| {
+                    available.iter().any(|rule| {
+                        applies(rule, period)
+                            && rule.include_value.is_some()
+                            && rule.count_hours.is_some()
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -150,62 +167,171 @@ impl<'a> Rules<'a> {
     }
 
     fn resolve(&self, key: &RubricKey, period: &str) -> Rubric {
+        self.assess(key, period, None).0
+    }
+
+    fn assess(
+        &self,
+        key: &RubricKey,
+        period: &str,
+        evidence: Option<&NatureEvidence>,
+    ) -> (Rubric, Option<RubricReview>) {
         let wildcard = RubricKey {
             code: key.code.clone(),
             table: None,
         };
         let lookup = |key: &RubricKey| {
-            self.rules.get(key).and_then(|versions| {
-                versions
-                    .iter()
-                    .find(|rule| {
-                        rule.first.as_str() <= period
-                            && rule.last.as_deref().is_none_or(|last| period <= last)
-                    })
-                    .copied()
-            })
-        };
-        let (description, mut include_value, mut count_hours) = if self.reference {
-            REFERENCE_PROFILE
-                .iter()
-                .find(|rule| rule.code == key.code)
-                .map(|rule| {
-                    (
-                        rule.description,
-                        Some(rule.include_value),
-                        Some(rule.count_hours),
-                    )
+            let mut matching = self
+                .rules
+                .get(key)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|rule| applies(rule, period));
+            let first = matching.next();
+            let conflict = first.is_some_and(|first| {
+                matching.any(|other| {
+                    first.company_exception == other.company_exception && first.first == other.first
                 })
+            });
+            (first, conflict)
+        };
+        let (matching, definition_conflict) = if self.reference {
+            (None, false)
         } else {
             let exact = lookup(key);
-            let fallback = lookup(&wildcard);
-            let matching = if fallback.is_some_and(|rule| rule.company_exception)
-                && exact.is_none_or(|rule| !rule.company_exception)
+            let generic = lookup(&wildcard);
+            if exact.0.is_none()
+                || (generic.0.is_some_and(|rule| rule.company_exception)
+                    && exact.0.is_some_and(|rule| !rule.company_exception))
             {
-                fallback
+                generic
             } else {
-                exact.or(fallback)
-            };
-            matching.map(|rule| {
-                (
-                    rule.description.as_str(),
-                    rule.include_value,
-                    rule.count_hours,
-                )
-            })
-        }
-        .unwrap_or(("Sem classificação", None, None));
-        if let Some(flags) = self.overrides.get(key) {
+                exact
+            }
+        };
+        let reference = self
+            .reference
+            .then(|| REFERENCE_PROFILE.iter().find(|rule| rule.code == key.code))
+            .flatten();
+        let description = reference
+            .map(|r| r.description)
+            .or_else(|| matching.map(|rule| rule.description.as_str()))
+            .unwrap_or("Sem classificação");
+        let mut include_value = reference
+            .map(|r| r.include_value)
+            .or_else(|| matching.and_then(|r| r.include_value));
+        let mut count_hours = reference
+            .map(|r| r.count_hours)
+            .or_else(|| matching.and_then(|r| r.count_hours));
+        let overrides = self.overrides.get(key);
+        if let Some(flags) = overrides {
             include_value = flags.include_value.or(include_value);
             count_hours = flags.count_hours.or(count_hours);
         }
-        Rubric {
-            key: key.clone(),
-            description: description.into(),
-            include_value: include_value.unwrap_or(false),
-            count_hours: count_hours.unwrap_or(false),
-            unclassified: include_value.is_none() || count_hours.is_none(),
-            mixed: false,
+        let complete = include_value.zip(count_hours);
+        let history = || {
+            [key, &wildcard].iter().any(|key| {
+                self.rules.get(*key).is_some_and(|versions| {
+                    versions
+                        .iter()
+                        .any(|rule| rule.include_value.is_some() || rule.count_hours.is_some())
+                })
+            })
+        };
+        let mut reason = None;
+        let scope = match complete {
+            Some((false, false)) => RubricScope::Excluded,
+            Some(_)
+                if self.reference
+                    || overrides
+                        .is_some_and(|r| r.include_value.is_some() && r.count_hours.is_some()) =>
+            {
+                RubricScope::Included
+            }
+            decision => {
+                let confirmed = self.confirmed_periods.contains(period);
+                reason = if definition_conflict {
+                    Some(RubricReview::ConflictingDefinition)
+                } else if evidence
+                    .is_some_and(|e| e.conflicts(matching.and_then(|rule| rule.nature.as_deref())))
+                {
+                    Some(RubricReview::ConflictingNature)
+                } else if decision.is_some() {
+                    None
+                } else if !confirmed && matching.is_none() {
+                    Some(RubricReview::MissingProfile)
+                } else if include_value.is_some() || count_hours.is_some() || history() {
+                    Some(if matching.is_none() {
+                        RubricReview::MissingDefinition
+                    } else {
+                        RubricReview::MissingRule
+                    })
+                } else {
+                    match evidence.and_then(NatureEvidence::scope) {
+                        Some(false) if confirmed => None,
+                        Some(true) => Some(if matching.is_some() {
+                            RubricReview::MissingRule
+                        } else {
+                            RubricReview::PotentiallyRelevant
+                        }),
+                        _ => Some(if !confirmed {
+                            RubricReview::MissingProfile
+                        } else {
+                            RubricReview::MissingNature
+                        }),
+                    }
+                };
+                match (reason, decision) {
+                    (Some(_), _) => RubricScope::NeedsReview,
+                    (None, Some(_)) => RubricScope::Included,
+                    (None, None) => RubricScope::OutsideScope,
+                }
+            }
+        };
+        (
+            Rubric {
+                key: key.clone(),
+                description: description.into(),
+                include_value: include_value.unwrap_or(false),
+                count_hours: count_hours.unwrap_or(false),
+                unclassified: reason.is_some(),
+                mixed: false,
+                scope,
+            },
+            reason,
+        )
+    }
+}
+
+fn applies(rule: &Rule, period: &str) -> bool {
+    rule.first.as_str() <= period && rule.last.as_deref().is_none_or(|last| period <= last)
+}
+
+#[derive(Default)]
+struct NatureEvidence {
+    codes: BTreeSet<String>,
+    missing: bool,
+}
+
+impl NatureEvidence {
+    fn conflicts(&self, defined: Option<&str>) -> bool {
+        self.codes.len() > 1
+            || defined.is_some_and(|nature| self.codes.iter().any(|observed| observed != nature))
+    }
+
+    fn scope(&self) -> Option<bool> {
+        if self.missing || self.codes.len() != 1 {
+            return None;
+        }
+        // eSocial Table 03. Leave unreviewed nature codes unknown instead of
+        // assuming that every unmapped code is outside the overtime calculation.
+        match self.codes.first()?.as_str() {
+            "1002" | "1003" | "1004" | "1011" | "1012" | "1205" => Some(true),
+            "1000" | "1015" | "1016" | "1017" | "1023" | "1050" | "1202" | "1203" | "1206"
+            | "1211" | "1409" | "1623" | "3501" | "5005" | "9201" | "9203" | "9205" | "9209"
+            | "9253" | "9908" => Some(false),
+            _ => None,
         }
     }
 }
@@ -240,6 +366,11 @@ fn month_rows(
             period: period.clone(),
             figures: known.get(period).cloned(),
             pending: pending.is_some_and(|set| set.contains(period)),
+            coverage: if known.contains_key(period) {
+                MonthCoverage::Effective
+            } else {
+                MonthCoverage::Unknown
+            },
         })
         .collect()
 }
@@ -335,7 +466,7 @@ fn report(
     paginate: bool,
 ) -> Result<CompleteReport> {
     let divisor = monthly_divisor(&query.first, &query.last, query.average_method)?;
-    let rules = Rules::new(query, &input.rules);
+    let rules = Rules::new(query, &input.rules, &periods);
     let eligible_relationships: BTreeSet<_> = input
         .registrations
         .iter()
@@ -371,23 +502,33 @@ fn report(
         group.employments.push(row.employment);
     }
 
-    let mut columns = BTreeSet::new();
-    for row in input.remuneration {
-        if row.period < query.first
-            || row.period > query.last
-            || !matches_worker(
+    let matches_line = |row: &Remuneration| {
+        row.period >= query.first
+            && row.period <= query.last
+            && matches_worker(
                 query,
                 &row.cpf,
                 row.name.as_deref(),
                 row.matricula.as_deref(),
             )
-            || (query.status.is_some()
-                && !row
+            && (query.status.is_none()
+                || row
                     .relationship
                     .is_some_and(|id| eligible_relationships.contains(&id)))
-        {
-            continue;
+    };
+    let mut evidence = BTreeMap::<_, NatureEvidence>::new();
+    if !query.reference_profile {
+        for row in input.remuneration.iter().filter(|row| matches_line(row)) {
+            if let Some(key) = rules.observed_key(row) {
+                let nature = evidence.entry((key, row.period.clone())).or_default();
+                nature.codes.extend(row.natures.iter().cloned());
+                nature.missing |= row.nature_missing;
+            }
         }
+    }
+    let mut columns = BTreeSet::new();
+    let mut observed_flags = BTreeMap::<_, (Rubric, Option<RubricReview>)>::new();
+    for row in input.remuneration.into_iter().filter(matches_line) {
         let rubric = rules.observed_key(&row);
         let key = worker_key(
             row.cpf,
@@ -401,22 +542,41 @@ fn report(
         group.name = group.name.take().or(row.name);
         group.matriculas.extend(row.matricula);
         group.unresolved |= row.relationship.is_none();
+        if let Some(id) = row.relationship {
+            group
+                .paid_relationships
+                .entry(row.period.clone())
+                .or_default()
+                .insert(id);
+        }
         let month = group.months.entry(row.period.clone()).or_default();
         let Some(rubric) = rubric else { continue };
-        let flags = rules.resolve(&rubric, &row.period);
-        columns.insert(rubric.clone());
-        group.unclassified |= flags.unclassified;
+        let key = (rubric.clone(), row.period.clone());
+        let (flags, reason) = observed_flags
+            .entry(key.clone())
+            .or_insert_with(|| rules.assess(&rubric, &row.period, evidence.get(&key)));
+        if let Some(reason) = reason {
+            group
+                .reviews
+                .insert((rubric.clone(), *reason, row.period.clone()));
+        }
+        let in_scope = flags.scope != RubricScope::OutsideScope;
+        if in_scope {
+            columns.insert(rubric.clone());
+        }
         let figures = Figures {
             hours: included(row.quantity.unwrap_or_default(), flags.count_hours),
             value: included(row.amount, flags.include_value),
             incomplete_hours: flags.count_hours && row.missing_quantity,
         };
         month.accumulate(&figures)?;
-        group
-            .rubrics
-            .entry(rubric.clone())
-            .or_default()
-            .accumulate(&figures)?;
+        if in_scope {
+            group
+                .rubrics
+                .entry(rubric.clone())
+                .or_default()
+                .accumulate(&figures)?;
+        }
         if keep_detail {
             let line = group
                 .detail
@@ -424,13 +584,14 @@ fn report(
                 .or_insert(DetailLine {
                     period: row.period,
                     rubric,
-                    description: flags.description,
+                    description: flags.description.clone(),
                     raw_quantity: None,
                     raw_value: Decimal::ZERO,
                     missing_quantity: false,
                     include_value: flags.include_value,
                     count_hours: flags.count_hours,
                     unclassified: flags.unclassified,
+                    scope: flags.scope,
                     figures: Figures::default(),
                 });
             if let Some(quantity) = row.quantity {
@@ -486,6 +647,7 @@ fn report(
     } else {
         for rule in &input.rules {
             if rule.first <= query.last
+                && (rule.include_value.is_some() || rule.count_hours.is_some())
                 && (rule.key.table.is_some()
                     || !columns.iter().any(|key| key.code == rule.key.code))
             {
@@ -506,13 +668,26 @@ fn report(
     let columns = columns
         .iter()
         .map(|key| {
-            let mut final_flags = rules.resolve(key, &query.last);
-            for period in &periods {
-                let flags = rules.resolve(key, period);
-                final_flags.mixed |= flags.include_value != final_flags.include_value
-                    || flags.count_hours != final_flags.count_hours
-                    || flags.description != final_flags.description
-                    || flags.unclassified != final_flags.unclassified;
+            let mut applicable = periods.iter().rev().filter_map(|period| {
+                observed_flags
+                    .get(&(key.clone(), period.clone()))
+                    .map(|item| &item.0)
+            });
+            let mut final_flags = match applicable.next() {
+                Some(flags) => {
+                    let mut summary = flags.clone();
+                    for observed in applicable {
+                        summary.mixed |= observed.include_value != flags.include_value
+                            || observed.count_hours != flags.count_hours
+                            || observed.scope != flags.scope;
+                        summary.unclassified |= observed.unclassified;
+                    }
+                    summary
+                }
+                None => rules.resolve(key, &query.last),
+            };
+            if final_flags.unclassified {
+                final_flags.scope = RubricScope::NeedsReview;
             }
             final_flags
         })
@@ -524,19 +699,41 @@ fn report(
     let mut detail = None;
     let mut worker_lines = BTreeMap::new();
     let mut provisional = pending_company;
-    let mut unclassified = false;
+    let mut coverage = CoverageSummary::default();
+    let mut reviews = BTreeMap::<_, BTreeSet<_>>::new();
     for (key, group) in groups {
         let totals = figures_over(group.months.values())?;
         let pending = pending_by_cpf.get(&key.cpf);
-        unclassified |= group.unclassified;
-        if !include_group(
-            query,
-            totals.as_ref(),
-            pending.is_some(),
-            group.unclassified,
-        ) {
+        let unclassified = !group.reviews.is_empty();
+        if !include_group(query, totals.as_ref(), pending.is_some(), unclassified) {
             continue;
         }
+        for (rubric, reason, period) in &group.reviews {
+            reviews
+                .entry((rubric.clone(), *reason))
+                .or_default()
+                .insert(period.clone());
+        }
+        let months = worker_months(&periods, &group, pending);
+        let mut partial = unclassified || pending.is_some();
+        for month in &months {
+            if month.pending {
+                continue;
+            }
+            match month.coverage {
+                MonthCoverage::ExpectedMissing => {
+                    coverage.expected_missing += 1;
+                    partial = true;
+                }
+                MonthCoverage::Unknown => {
+                    coverage.unknown += 1;
+                    partial = true;
+                }
+                _ => {}
+            }
+        }
+        coverage.missing_quantities |= totals.as_ref().is_some_and(|f| f.incomplete_hours);
+        provisional |= partial;
         for (period, figures) in &group.months {
             totals_by_month
                 .entry(period.clone())
@@ -555,9 +752,6 @@ fn report(
                 .accumulate(&figures)?;
             rubrics.insert(index, figures);
         }
-        let partial =
-            group.unclassified || pending.is_some() || group.months.len() != periods.len();
-        provisional |= partial;
         let rubric_averages = rubrics
             .iter()
             .map(|(&index, figures)| Ok((index, average(figures, divisor, partial)?)))
@@ -567,26 +761,7 @@ fn report(
             name: group.name,
             matriculas: group.matriculas.into_iter().collect(),
             employments: group.employments,
-            months: group
-                .months
-                .iter()
-                .map(|(period, figures)| Month {
-                    period: period.clone(),
-                    figures: Some(figures.clone()),
-                    pending: pending.is_some_and(|set| set.contains(period)),
-                })
-                .chain(
-                    pending
-                        .into_iter()
-                        .flatten()
-                        .filter(|period| !group.months.contains_key(*period))
-                        .map(|period| Month {
-                            period: period.clone(),
-                            figures: None,
-                            pending: true,
-                        }),
-                )
-                .collect(),
+            months,
             rubrics,
             percentage: percentage(totals.as_ref(), rate(query))?,
             average: totals
@@ -597,14 +772,14 @@ fn report(
             totals,
             unresolved_identity: group.unresolved,
             pending: pending.is_some(),
-            unclassified: group.unclassified,
+            unclassified,
         };
         let wants_detail = query.worker.as_ref() == Some(&worker.key);
         if wants_detail || !paginate {
             let lines: Vec<_> = group.detail.into_values().collect();
             if wants_detail {
                 detail = Some(Detail {
-                    worker: complete_months(worker.clone(), &periods),
+                    worker: worker.clone(),
                     lines: lines.clone(),
                     sources: Vec::new(),
                     more_sources: false,
@@ -658,7 +833,6 @@ fn report(
                 .into_iter()
                 .skip((page - 1) * PAGE_SIZE)
                 .take(if paginate { PAGE_SIZE } else { worker_count })
-                .map(|worker| complete_months(worker, &periods))
                 .collect(),
             monthly_totals: month_rows(&periods, &totals_by_month, Some(&pending_company_periods)),
             rubric_totals: totals_by_rubric,
@@ -673,7 +847,16 @@ fn report(
             monthly_divisor: divisor,
             rubric_averages,
             catalogs: input.catalogs,
-            unclassified,
+            unclassified: !reviews.is_empty(),
+            classification_issues: reviews
+                .into_iter()
+                .map(|((key, reason), periods)| ClassificationIssue {
+                    key,
+                    reason,
+                    periods: periods.into_iter().collect(),
+                })
+                .collect(),
+            coverage,
             totals,
             worker_count,
             page,
@@ -686,21 +869,73 @@ fn report(
     })
 }
 
-fn complete_months(mut worker: Worker, periods: &[String]) -> Worker {
-    let mut sparse: BTreeMap<_, _> = std::mem::take(&mut worker.months)
-        .into_iter()
-        .map(|month| (month.period.clone(), month))
-        .collect();
-    worker.months = periods
+fn worker_months(
+    periods: &[String],
+    group: &Group,
+    pending: Option<&BTreeSet<String>>,
+) -> Vec<Month> {
+    periods
         .iter()
         .map(|period| {
-            sparse.remove(period).unwrap_or_else(|| Month {
+            let figures = group.months.get(period).cloned();
+            let coverage = employment_coverage(group, period, figures.is_some());
+            Month {
                 period: period.clone(),
-                ..Month::default()
-            })
+                figures,
+                pending: pending.is_some_and(|set| set.contains(period)),
+                coverage,
+            }
         })
-        .collect();
-    worker
+        .collect()
+}
+
+fn employment_coverage(group: &Group, period: &str, paid: bool) -> MonthCoverage {
+    use MonthCoverage::*;
+    let paid_ids = group.paid_relationships.get(period);
+    let mut coverage = if paid { Effective } else { Unknown };
+    let mut before = false;
+    let mut after = false;
+    let mut uncertain = group.employments.is_empty() || (group.unresolved && !paid);
+    for employment in &group.employments {
+        if paid_ids.is_some_and(|ids| ids.contains(&employment.id)) {
+            continue;
+        }
+        let admission = employment.admission.as_deref().and_then(date_month);
+        let termination = employment.termination.as_deref().and_then(date_month);
+        if admission
+            .zip(termination)
+            .is_some_and(|(start, end)| start > end)
+        {
+            uncertain = true;
+        } else if admission.is_some_and(|start| period < start) {
+            before = true;
+        } else if termination.is_some_and(|end| period > end) {
+            after = true;
+        } else if admission.is_none()
+            || (termination.is_none() && employment.status == crate::registry::Status::Terminated)
+        {
+            uncertain = true;
+        } else {
+            coverage = ExpectedMissing;
+        }
+    }
+    if coverage == ExpectedMissing || paid {
+        return coverage;
+    }
+    if uncertain {
+        return Unknown;
+    }
+    match (before, after) {
+        (true, false) => BeforeAdmission,
+        (false, true) => AfterTermination,
+        (true, true) => BetweenRelationships,
+        (false, false) => Unknown,
+    }
+}
+
+fn date_month(date: &str) -> Option<&str> {
+    date.get(..7)
+        .filter(|period| crate::business::is_month(period))
 }
 
 #[cfg(test)]
@@ -736,6 +971,8 @@ mod tests {
                     table: "A".into(),
                     quantity: Some(Decimal::new(25, 2)),
                     missing_quantity: false,
+                    natures: BTreeSet::new(),
+                    nature_missing: true,
                     amount: if i == 30 {
                         Decimal::ZERO
                     } else {
@@ -868,5 +1105,182 @@ mod tests {
         let confirmed = calculate(&query, periods, dataset()).unwrap();
         assert_eq!(confirmed.worker_count, 1);
         assert_eq!(confirmed.totals.unwrap(), Figures::default());
+    }
+
+    #[test]
+    fn confirmed_scope_ignores_base_pay_and_reports_unmapped_or_conflicting_evidence() {
+        let mut input = dataset();
+        input.registrations.truncate(1);
+        input.remuneration.truncate(1);
+        let base = &mut input.remuneration[0];
+        base.natures = BTreeSet::from(["1003".into()]);
+        base.nature_missing = false;
+        let base = base.clone();
+        input.rules = [
+            ("42", true, true),
+            ("EXCLUDED", false, false),
+            ("CONFLICT", true, false),
+        ]
+        .into_iter()
+        .map(|(code, include_value, count_hours)| Rule {
+            key: RubricKey {
+                code: code.into(),
+                table: None,
+            },
+            first: "2028-02".into(),
+            last: None,
+            description: "Rubrica cadastrada".into(),
+            include_value: Some(include_value),
+            count_hours: Some(count_hours),
+            company_exception: false,
+            nature: Some("1003".into()),
+        })
+        .collect();
+        for (code, nature) in [
+            ("SALARY", Some("1000")),
+            ("EXCLUDED", Some("1205")),
+            ("CONFLICT", Some("1205")),
+            ("REVIEW", Some("1012")),
+            ("UNKNOWN", None),
+        ] {
+            input.remuneration.push(Remuneration {
+                code: code.into(),
+                natures: nature.into_iter().map(str::to_owned).collect(),
+                nature_missing: nature.is_none(),
+                ..base.clone()
+            });
+        }
+        let query = Query {
+            first: "2028-02".into(),
+            last: "2028-02".into(),
+            ..Query::default()
+        };
+        let report = calculate_all(&query, vec![query.first.clone()], input).unwrap();
+        let rows = report.worker_lines.values().next().unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.rubric.code == "SALARY")
+                .unwrap()
+                .scope,
+            RubricScope::OutsideScope
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.rubric.code == "EXCLUDED")
+                .unwrap()
+                .scope,
+            RubricScope::Excluded
+        );
+        assert!(!report
+            .summary
+            .columns
+            .iter()
+            .any(|rubric| rubric.key.code == "SALARY"));
+        let issues: BTreeMap<_, _> = report
+            .summary
+            .classification_issues
+            .iter()
+            .map(|issue| (issue.key.code.as_str(), issue.reason))
+            .collect();
+        assert_eq!(
+            issues,
+            BTreeMap::from([
+                ("CONFLICT", RubricReview::ConflictingNature),
+                ("REVIEW", RubricReview::PotentiallyRelevant),
+                ("UNKNOWN", RubricReview::MissingNature),
+            ])
+        );
+        let totals = report.summary.totals.unwrap();
+        assert_eq!(totals.value, base.amount * Decimal::TWO);
+        assert_eq!(totals.hours, base.quantity.unwrap());
+    }
+
+    #[test]
+    fn employment_dates_distinguish_covered_zero_and_missing_months_across_relationships() {
+        let mut input = dataset();
+        input.registrations.truncate(1);
+        input.remuneration.truncate(1);
+        let first = &mut input.registrations[0];
+        first.employment.admission = Some("2028-02-12".into());
+        first.employment.termination = Some("2028-02-29".into());
+        let cpf = first.cpf.clone();
+        input.registrations.push(Registration {
+            cpf,
+            name: None,
+            employment: Employment {
+                id: 32,
+                matricula: Some("032".into()),
+                admission: Some("2028-04-10".into()),
+                termination: Some("2028-05-01".into()),
+                status: Status::Terminated,
+            },
+        });
+        let second = Remuneration {
+            relationship: Some(32),
+            matricula: Some("032".into()),
+            period: "2028-04".into(),
+            amount: Decimal::ZERO,
+            quantity: Some(Decimal::ZERO),
+            ..input.remuneration[0].clone()
+        };
+        input.remuneration.push(second.clone());
+        let periods: Vec<_> = (1..=6).map(|month| format!("2028-{month:02}")).collect();
+        let query = Query {
+            first: periods[0].clone(),
+            last: periods[5].clone(),
+            reference_profile: true,
+            ..Query::default()
+        };
+        // The selector uses current status only when explicitly supplied.
+        let mut active = query.clone();
+        active.status = Some(Status::Active);
+        let selected = Dataset {
+            company: input.company.clone(),
+            catalogs: vec![],
+            registrations: input
+                .registrations
+                .iter()
+                .map(|row| Registration {
+                    cpf: row.cpf.clone(),
+                    name: None,
+                    employment: row.employment.clone(),
+                })
+                .collect(),
+            remuneration: input.remuneration.clone(),
+            rules: vec![],
+            pending: vec![],
+        };
+        assert_eq!(
+            calculate(&active, periods.clone(), selected)
+                .unwrap()
+                .worker_count,
+            0
+        );
+
+        input.remuneration.push(Remuneration {
+            period: "2028-05".into(),
+            ..second
+        });
+        let report = calculate(&query, periods, input).unwrap();
+        let worker = &report.workers[0];
+        assert_eq!(worker.employments.len(), 2);
+        assert_eq!(
+            worker
+                .months
+                .iter()
+                .map(|month| month.coverage)
+                .collect::<Vec<_>>(),
+            [
+                MonthCoverage::BeforeAdmission,
+                MonthCoverage::Effective,
+                MonthCoverage::BetweenRelationships,
+                MonthCoverage::Effective,
+                MonthCoverage::Effective,
+                MonthCoverage::AfterTermination,
+            ]
+        );
+        assert_eq!(worker.months[3].figures, Some(Figures::default()));
+        assert!(!report.average.unwrap().provisional);
+        assert_eq!(report.monthly_divisor, 5);
     }
 }

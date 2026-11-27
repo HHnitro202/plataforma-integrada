@@ -374,6 +374,8 @@ For any competence, temporary report switches take precedence over company excep
 
 Select **Meses decorridos** for the default average divisor. December 2025 to September 2026 includes ten competences and divides by nine. **Meses do calendário, inclusive** divides the same interval by ten. Both methods divide a single month by one. The report shows the method and divisor, monthly averages for workers and rubrics, and coverage warnings for partial results. A dash denotes missing effective remuneration, and partial hours reflect known quantities. The **Totais mensais**, **Totais por rubrica** and **Percentual** views use the same reporting service.
 
+Historical consultation starts with all current employment statuses. Use **Filtros avançados** to explicitly limit the report by current status. **Limpar filtros** restores the defaults for the selected company and period, and **Filtros aplicados** describes the displayed result. Review uncovered rubrics by code, table and competence in **Rubricas a revisar**. Worker details distinguish months outside known relationships from expected remuneration gaps.
+
 For SQL integration checks, point `CONSULTATION_TEST_URL` and `CONSULTATION_TEST_OWNER` at an empty disposable PostgreSQL database named with the `consultation_test` prefix and apply the migrations as its owner.
 
 ```bash

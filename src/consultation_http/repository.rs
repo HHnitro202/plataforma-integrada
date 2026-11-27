@@ -67,6 +67,7 @@ struct Item {
     quantity: Option<Decimal>,
     amount: Decimal,
     missing_quantity: bool,
+    nature_groups: sqlx::types::Json<Vec<Vec<String>>>,
 }
 
 pub(super) async fn snapshot(
@@ -111,7 +112,8 @@ pub(super) async fn snapshot(
     let items = sqlx::query_as::<_, Item>(
         "SELECT e.cpf,p.name,e.relationship_id,e.matricula,e.period,e.code,e.rubric_table,
          CASE WHEN e.matricula IS NULL AND e.relationship_id IS NULL THEN e.xml_hash||':'||e.declaration_group END AS source_group,
-         sum(e.quantity) AS quantity,sum(e.amount) AS amount,bool_or(e.quantity IS NULL) AS missing_quantity
+         sum(e.quantity) AS quantity,sum(e.amount) AS amount,bool_or(e.quantity IS NULL) AS missing_quantity,
+         jsonb_agg(DISTINCT e.natures) AS nature_groups
          FROM esocial.effective_remuneration e LEFT JOIN core.people p ON p.id=e.person_id
          WHERE e.company_id=$1 AND e.assessment='1' AND e.period_kind='monthly'
          AND e.competence BETWEEN $2 AND $3 AND e.period BETWEEN $2 AND $3
@@ -186,6 +188,8 @@ pub(super) async fn snapshot(
                     quantity: row.quantity,
                     amount: row.amount,
                     missing_quantity: row.missing_quantity,
+                    nature_missing: row.nature_groups.iter().any(Vec::is_empty),
+                    natures: row.nature_groups.0.into_iter().flatten().collect(),
                 })
                 .collect(),
             rules,
@@ -209,6 +213,7 @@ struct RuleRow {
     include_value: Option<bool>,
     count_hours: Option<bool>,
     company_exception: bool,
+    nature: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -251,7 +256,7 @@ async fn reporting_rules(
         .fetch_all(&mut *conn).await?;
     let mut rows = sqlx::query_as::<_, RuleRow>(
        r#"SELECT code,rubric_table AS "table",effective_from AS "first",effective_until AS "last",
-            description,include_value,count_hours,true AS company_exception
+            description,include_value,count_hours,true AS company_exception,NULL::text AS nature
           FROM esocial.overtime_reporting_rules
           WHERE company_id=$1 AND effective_from<=$2 AND (effective_until IS NULL OR effective_until >= $3)
           LIMIT 5001"#).bind(query.company_id).bind(&query.last).bind(&query.first).fetch_all(&mut *conn).await?;
@@ -264,7 +269,7 @@ async fn reporting_rules(
         let profiles: Vec<_> = assignments.iter().map(|m| m.profile_id).collect();
         rows.extend(sqlx::query_as::<_, RuleRow>(
             r#"SELECT d.code,d."table",m.period AS "first",m.period AS "last",d.description,
-                     r.include_value,r.count_hours,false AS company_exception
+                     r.include_value,r.count_hours,false AS company_exception,d.nature
                FROM unnest($1::text[],$2::bigint[],$3::bigint[]) m(period,catalog,profile)
                JOIN core.rubric_definitions d ON d.catalog_id=m.catalog AND d.active
                  AND m.period BETWEEN d."first" AND coalesce(d."last",'9999-12')
@@ -311,6 +316,7 @@ async fn reporting_rules(
                 include_value: row.include_value,
                 count_hours: row.count_hours,
                 company_exception: row.company_exception,
+                nature: row.nature,
             })
             .collect(),
         names,

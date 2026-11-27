@@ -79,14 +79,14 @@ pub struct RubricKey {
     pub table: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Inclusion {
     pub rubric: RubricKey,
     pub include_value: Option<bool>,
     pub count_hours: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Query {
     pub company_id: i64,
@@ -158,6 +158,72 @@ pub struct Month {
     /// None denotes no effective source for this month.
     pub figures: Option<Figures>,
     pub pending: bool,
+    #[serde(default)]
+    pub coverage: MonthCoverage,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonthCoverage {
+    #[default]
+    Unknown,
+    Effective,
+    BeforeAdmission,
+    AfterTermination,
+    BetweenRelationships,
+    ExpectedMissing,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RubricReview {
+    MissingProfile,
+    MissingDefinition,
+    MissingRule,
+    MissingNature,
+    PotentiallyRelevant,
+    ConflictingNature,
+    ConflictingDefinition,
+}
+
+impl RubricReview {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MissingProfile => "Sem perfil aplicável",
+            Self::MissingDefinition => "Sem definição vigente na tabela ou competência",
+            Self::MissingRule => "Sem regra no perfil",
+            Self::MissingNature => "Natureza eSocial ausente ou não reconhecida",
+            Self::PotentiallyRelevant => "Natureza pode afetar horas extras ou reflexos",
+            Self::ConflictingNature => {
+                "Naturezas divergentes entre ocorrências ou cadastro e eSocial"
+            }
+            Self::ConflictingDefinition => "Mais de uma definição aplicável para a mesma rubrica",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RubricScope {
+    #[default]
+    Included,
+    Excluded,
+    OutsideScope,
+    NeedsReview,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClassificationIssue {
+    pub key: RubricKey,
+    pub reason: RubricReview,
+    pub periods: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CoverageSummary {
+    pub expected_missing: usize,
+    pub unknown: usize,
+    pub missing_quantities: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -168,6 +234,8 @@ pub struct Rubric {
     pub count_hours: bool,
     pub mixed: bool,
     pub unclassified: bool,
+    #[serde(default)]
+    pub scope: RubricScope,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -205,6 +273,8 @@ pub struct DetailLine {
     pub include_value: bool,
     pub count_hours: bool,
     pub unclassified: bool,
+    #[serde(default)]
+    pub scope: RubricScope,
     pub figures: Figures,
 }
 
@@ -239,6 +309,10 @@ pub struct Report {
     pub rubric_averages: std::collections::BTreeMap<usize, MonthlyAverage>,
     pub catalogs: Vec<AppliedCatalog>,
     pub unclassified: bool,
+    #[serde(default)]
+    pub classification_issues: Vec<ClassificationIssue>,
+    #[serde(default)]
+    pub coverage: CoverageSummary,
     pub percentage: Option<Percentage>,
     pub worker_count: usize,
     pub page: usize,

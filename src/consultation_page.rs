@@ -30,6 +30,9 @@ struct Screen {
     percentage: RwSignal<String>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    report_request: RwSignal<u64>,
+    period_request: RwSignal<u64>,
+    report_failed: RwSignal<bool>,
     period_busy: RwSignal<bool>,
     periods_loaded: RwSignal<bool>,
     tab: RwSignal<Tab>,
@@ -38,18 +41,35 @@ struct Screen {
 }
 
 impl Screen {
-    fn consult(self) {
-        let mut query = self.query.get_untracked();
-        match parse_percentage(&self.percentage.get_untracked()) {
-            Some(rate) => query.rate = rate,
-            None => {
-                self.error
-                    .set(Some("Informe um percentual de zero a 100%.".into()));
-                return;
-            }
-        }
+    fn result_controls_disabled(self) -> bool {
+        self.busy.get() || self.stale()
+    }
+
+    fn draft(self) -> Option<Query> {
+        let mut query = self.query.get();
+        query.rate = parse_percentage(&self.percentage.get())?;
         query.page = 1;
         query.worker = None;
+        Some(query)
+    }
+
+    fn stale(self) -> bool {
+        self.applied.with(|applied| {
+            applied.as_ref().is_some_and(|applied| {
+                let mut filters = applied.clone();
+                filters.page = 1;
+                filters.worker = None;
+                self.draft().as_ref() != Some(&filters)
+            })
+        })
+    }
+
+    fn consult(self) {
+        let Some(query) = untrack(|| self.draft()) else {
+            self.error
+                .set(Some("Informe um percentual de zero a 100%.".into()));
+            return;
+        };
         self.load(query);
     }
 
@@ -59,43 +79,57 @@ impl Screen {
     )]
     fn load(self, query: Query) {
         browser_only! {
-            if self.busy.get_untracked() { return; }
-            self.busy.set(true);
-            self.error.set(None);
+            let request = self.report_request.get_untracked().wrapping_add(1);
+            batch(|| {
+                self.report_request.set(request);
+                self.busy.set(true);
+                self.report_failed.set(false);
+                self.error.set(None);
+            });
             leptos::task::spawn_local(async move {
                 let result = api::post("/api/esocial/consulta", &query).await;
-                if self.result.is_disposed() { return; }
-                self.busy.set(false);
-                // Selecting a different company invalidates any in-flight result.
-                if query.company_id != self.query.with_untracked(|draft| draft.company_id) { return; }
-                match result {
-                    Ok(report) => {
-                        self.applied.set(Some(query));
-                        self.result.set(Some(report));
-                    }
-                    Err(error) => self.error.set(Some(error)),
+                if self.result.is_disposed() || self.report_request.get_untracked() != request {
+                    return;
                 }
+                batch(|| {
+                    self.busy.set(false);
+                    match result {
+                        Ok(report) => {
+                            self.applied.set(Some(query));
+                            self.result.set(Some(report));
+                        }
+                        Err(error) => {
+                            self.report_failed.set(true);
+                            self.error.set(Some(error));
+                        }
+                    }
+                });
             });
         }
     }
 
     fn company(self, company_id: i64) {
-        self.query.update(|query| {
-            query.company_id = company_id;
-            query.first.clear();
-            query.last.clear();
-            query.overrides.clear();
-            query.reference_profile = false;
-            query.catalog_id = None;
-            query.profile_id = None;
+        let request = self.period_request.get_untracked().wrapping_add(1);
+        batch(|| {
+            self.report_request
+                .update(|request| *request = request.wrapping_add(1));
+            self.period_request.set(request);
+            self.busy.set(false);
+            self.report_failed.set(false);
+            self.query.set(Query {
+                company_id,
+                ..Query::default()
+            });
+            self.applied.set(None);
+            self.result.set(None);
+            self.error.set(None);
+            self.percentage.set(String::new());
+            self.competences.set(Vec::new());
+            self.period_busy.set(company_id > 0);
+            self.periods_loaded.set(false);
+            self.rules_open.set(false);
+            self.tab.set(Tab::Monthly);
         });
-        self.applied.set(None);
-        self.result.set(None);
-        self.error.set(None);
-        self.percentage.set(String::new());
-        self.competences.set(Vec::new());
-        self.period_busy.set(company_id > 0);
-        self.periods_loaded.set(false);
         browser_only! {
             if company_id == 0 { return; }
             leptos::task::spawn_local(async move {
@@ -103,26 +137,43 @@ impl Screen {
                     "/api/esocial/consulta/competencias",
                     &std::collections::BTreeMap::from([("company_id", company_id)]),
                 ).await;
-                if self.query.is_disposed() || self.query.with_untracked(|q| q.company_id) != company_id { return; }
-                self.period_busy.set(false);
-                match result {
-                    Ok(periods) => {
-                        self.query.update(|q| {
-                            q.first = periods.first().cloned().unwrap_or_default();
-                            q.last = periods.last().cloned().unwrap_or_default();
-                        });
-                        self.competences.set(periods);
-                        self.periods_loaded.set(true);
-                    }
-                    Err(error) => self.error.set(Some(error)),
+                if self.query.is_disposed() || self.period_request.get_untracked() != request {
+                    return;
                 }
+                batch(|| {
+                    self.period_busy.set(false);
+                    match result {
+                        Ok(periods) => {
+                            self.query.update(|q| {
+                                q.first = periods.first().cloned().unwrap_or_default();
+                                q.last = periods.last().cloned().unwrap_or_default();
+                            });
+                            self.competences.set(periods);
+                            self.periods_loaded.set(true);
+                        }
+                        Err(error) => self.error.set(Some(error)),
+                    }
+                });
             });
         }
     }
 
-    fn change_filter(self, change: impl FnOnce(&mut Query)) {
-        self.query.update(change);
-        if self.applied.with_untracked(Option::is_some) {
+    fn clear(self) {
+        let refresh = self.applied.with_untracked(Option::is_some) || self.busy.get_untracked();
+        batch(|| {
+            self.query.update(|query| {
+                *query = Query {
+                    company_id: query.company_id,
+                    first: std::mem::take(&mut query.first),
+                    last: std::mem::take(&mut query.last),
+                    ..Query::default()
+                };
+            });
+            self.error.set(None);
+            self.percentage.set(String::new());
+            self.rules_open.set(false);
+        });
+        if refresh {
             self.consult();
         }
     }
@@ -145,7 +196,10 @@ impl Screen {
         }
     }
 
-    fn change_rule(self, rubric: Rubric, monetary: bool, checked: bool) {
+    fn change_rule(self, rubric: Rubric, monetary: Option<bool>, checked: bool) {
+        if untrack(|| self.stale()) {
+            return;
+        }
         let Some(mut query) = self.applied.get_untracked() else {
             return;
         };
@@ -159,10 +213,13 @@ impl Screen {
                 include_value: None,
                 count_hours: None,
             });
-        if monetary {
-            rule.include_value = Some(checked);
-        } else {
-            rule.count_hours = Some(checked);
+        match monetary {
+            Some(true) => rule.include_value = Some(checked),
+            Some(false) => rule.count_hours = Some(checked),
+            None => {
+                rule.include_value = Some(false);
+                rule.count_hours = Some(false);
+            }
         }
         query
             .overrides
@@ -207,6 +264,9 @@ pub(crate) fn ConsultationPage() -> AnyView {
         percentage: RwSignal::new(String::new()),
         error: RwSignal::new(None),
         busy: RwSignal::new(false),
+        report_request: RwSignal::new(0),
+        period_request: RwSignal::new(0),
+        report_failed: RwSignal::new(false),
         period_busy: RwSignal::new(false),
         periods_loaded: RwSignal::new(false),
         tab: RwSignal::new(Tab::Monthly),
@@ -244,7 +304,11 @@ pub(crate) fn ConsultationPage() -> AnyView {
             </div>
             <Filters screen/>
             {move || screen.error.get().map(|error| view!{<p role="alert" class="notice">{error}</p>})}
-            <p role="status">{move || (screen.busy.get() || screen.period_busy.get()).then_some("Consultando remuneração…")}</p>
+            <p role="status">{move || if screen.period_busy.get() {
+                Some("Carregando competências…")
+            } else if screen.busy.get() {
+                Some("Consultando remuneração…")
+            } else { None }}</p>
             {move || screen.result.get().map(|report| view!{<Results screen report/>})}
         </section>
     }.into_any()
@@ -257,50 +321,117 @@ fn Filters(screen: Screen) -> AnyView {
         <form class="payroll-card" on:submit=move |event| {event.prevent_default(); screen.consult();}>
             <div class="payroll-fields">
                 <label class="payroll-field">"Empresa"
-                    <select required disabled=move || screen.busy.get()
+                    <select required
                         prop:value=move || query.with(|q| if q.company_id > 0 { q.company_id.to_string() } else { String::new() })
                         on:change=move |event| screen.company(event_target_value(&event).parse().unwrap_or(0))>
-                        <option value="">"Selecione"</option>
+                        <option value="" prop:selected=move ||query.with(|q|q.company_id==0)>"Selecione"</option>
                         {move || screen.companies.get().into_iter().map(|company| view! {
-                            <option value=company.id.to_string()>{company.name}</option>
+                            <option value=company.id.to_string() prop:selected=move ||query.with(|q|q.company_id==company.id)>{company.name}</option>
                         }).collect_view()}
                     </select>
                 </label>
+                <label class="payroll-field">"Competência inicial"
+                    <input type="month" required disabled=move ||screen.period_busy.get()
+                        prop:value=move || query.with(|q|q.first.clone())
+                        on:input=move |event| query.update(|q|q.first=event_target_value(&event))/>
+                </label>
+                <label class="payroll-field">"Competência final"
+                    <input type="month" required disabled=move ||screen.period_busy.get()
+                        prop:value=move || query.with(|q|q.last.clone())
+                        on:input=move |event| query.update(|q|q.last=event_target_value(&event))/>
+                </label>
+                <label class="payroll-field">"Catálogo de rubricas"
+                    <select disabled=move ||query.with(|q|q.reference_profile)
+                        on:change=move |event| {
+                            let value=event_target_value(&event);
+                            query.update(|q| { q.catalog_id=value.parse().ok(); q.overrides.clear(); });
+                        }>
+                        <option value="company" prop:selected=move ||query.with(|q|q.catalog_id.is_none())>"Catálogo associado à empresa"</option>
+                        {move || screen.catalog_options.get().catalogs.into_iter().map(|item|view!{
+                            <option value=item.id.to_string() prop:selected=move ||query.with(|q|q.catalog_id==Some(item.id))>
+                                {format!("{} · {}",item.name,item.source)}
+                            </option>
+                        }).collect_view()}
+                    </select>
+                </label>
+                <label class="payroll-field">"Perfil de cálculo"
+                    <select on:change=move |event| {
+                            let value=event_target_value(&event);
+                            query.update(|q| {
+                                q.reference_profile=value=="reference";
+                                q.profile_id=value.parse().ok();
+                                if q.reference_profile { q.catalog_id=None; }
+                                q.overrides.clear();
+                            });
+                        }>
+                        <option value="company" prop:selected=move ||query.with(|q|!q.reference_profile && q.profile_id.is_none())>"Perfil associado à empresa"</option>
+                        {move || screen.catalog_options.get().profiles.into_iter().map(|item|view!{
+                            <option value=item.id.to_string() prop:selected=move ||query.with(|q|q.profile_id==Some(item.id))>{item.name}</option>
+                        }).collect_view()}
+                        <option value="reference" prop:selected=move ||query.with(|q|q.reference_profile)>"Perfil da planilha de referência"</option>
+                    </select>
+                </label>
+            </div>
+            <AdvancedFilters screen/>
+            {move || {
+                let count=screen.competences.with(Vec::len);
+                if count > 0 { Some(format!("{count} competências com remuneração efetiva.")) }
+                else if screen.periods_loaded.get() {
+                    Some("Nenhuma competência com remuneração efetiva. Você pode informar um intervalo para consultar pendências ou vínculos cadastrados.".into())
+                } else { None }
+            }.into_view()}
+            <div class="payroll-actions">
+                <button type="submit" class="primary" disabled=move || screen.period_busy.get()>"Consultar"</button>
+                <button type="button" class="registry-secondary" disabled=move || screen.period_busy.get()
+                    title="Mantém a empresa e o período"
+                    on:click=move |_|screen.clear()>"Limpar filtros"</button>
+            </div>
+        </form>
+    }.into_any()
+}
+
+#[component]
+fn AdvancedFilters(screen: Screen) -> impl IntoView {
+    let query = screen.query;
+    view! {
+        <details class="consultation-filters">
+            <summary>"Filtros avançados"</summary>
+            <div class="payroll-fields">
+                <label class="payroll-field">"Nome"
+                    <input maxlength="300" prop:value=move ||query.with(|q|q.name.clone())
+                        on:input=move |event|query.update(|q|q.name=event_target_value(&event))/>
+                </label>
+                <label class="payroll-field">"CPF"
+                    <input inputmode="numeric" maxlength="14" prop:value=move ||query.with(|q|q.cpf.clone())
+                        on:input=move |event| {
+                            let value=event_target_value(&event);
+                            query.update(|q|q.cpf=platform_core::identifier::identifier_search_key(&value)
+                                .filter(|cpf| cpf.len() <= 11 && cpf.bytes().all(|byte|byte.is_ascii_digit())).unwrap_or(value));
+                        }/>
+                </label>
+                <label class="payroll-field">"Matrícula"
+                    <input maxlength="30" prop:value=move ||query.with(|q|q.matricula.clone())
+                        on:input=move |event|query.update(|q|q.matricula=event_target_value(&event))/>
+                </label>
+                <label class="payroll-field">"Situação atual do vínculo"
+                    <select aria-describedby="consultation-current-status"
+                        prop:value=move ||query.with(|q|q.status.map(Status::key).unwrap_or_default())
+                        on:change=move |event|query.update(|q|q.status=Status::from_key(&event_target_value(&event)))>
+                        <option value="">"Todas, incluindo vínculos encerrados"</option>
+                        {Status::ALL.iter().map(|status|view!{<option value=status.key()>{status.label()}</option>}).collect_view()}
+                    </select>
+                </label>
                 <label class="payroll-field">"Agrupamento"
-                    <select on:change=move |event| query.update(|q| q.group = if event_target_value(&event) == "relationship" {GroupBy::Relationship} else {GroupBy::Person})>
+                    <select prop:value=move ||query.with(|q|if q.group==GroupBy::Relationship {"relationship"} else {"person"})
+                        on:change=move |event|query.update(|q|q.group=if event_target_value(&event)=="relationship" {GroupBy::Relationship} else {GroupBy::Person})>
                         <option value="person">"Por CPF"</option>
                         <option value="relationship">"Por vínculo"</option>
                     </select>
                 </label>
-                <label class="payroll-field">"Competência inicial"
-                    <input type="month" required prop:value=move || query.with(|q|q.first.clone())
-                        on:input=move |event| query.update(|q|q.first=event_target_value(&event))/>
-                </label>
-                <label class="payroll-field">"Competência final"
-                    <input type="month" required prop:value=move || query.with(|q|q.last.clone())
-                        on:input=move |event| query.update(|q|q.last=event_target_value(&event))/>
-                </label>
-                <label class="payroll-field">"Nome"
-                    <input maxlength="300" on:input=move |event| query.update(|q|q.name=event_target_value(&event))/>
-                </label>
-                <label class="payroll-field">"CPF"
-                    <input inputmode="numeric" maxlength="14" on:input=move |event| {
-                        let value=event_target_value(&event);
-                        query.update(|q|q.cpf=platform_core::identifier::identifier_search_key(&value)
-                            .filter(|cpf| cpf.len() <= 11 && cpf.bytes().all(|byte|byte.is_ascii_digit())).unwrap_or(value));
-                    }/>
-                </label>
-                <label class="payroll-field">"Matrícula"
-                    <input maxlength="30" on:input=move |event| query.update(|q|q.matricula=event_target_value(&event))/>
-                </label>
-                <label class="payroll-field">"Situação atual do vínculo"
-                    <select on:change=move |event| query.update(|q|q.status=Status::from_key(&event_target_value(&event)))>
-                        <option value="">"Todas, incluindo vínculos encerrados"</option>
-                        {Status::ALL.iter().map(|status| view!{<option value=status.key()>{status.label()}</option>}).collect_view()}
-                    </select>
-                </label>
                 <label class="payroll-field">"Cobertura da remuneração"
-                    <select on:change=move |event| query.update(|q|q.coverage=match event_target_value(&event).as_str() {
+                    <select prop:value=move ||query.with(|q|match q.coverage {
+                        CoverageFilter::All=>"all", CoverageFilter::WithoutRemuneration=>"missing", CoverageFilter::WithRemuneration=>"effective"
+                    }) on:change=move |event|query.update(|q|q.coverage=match event_target_value(&event).as_str() {
                         "all"=>CoverageFilter::All, "missing"=>CoverageFilter::WithoutRemuneration, _=>CoverageFilter::WithRemuneration
                     })>
                         <option value="effective">"Com remuneração ou evento pendente"</option>
@@ -309,7 +440,9 @@ fn Filters(screen: Screen) -> AnyView {
                     </select>
                 </label>
                 <label class="payroll-field">"Horas extras consideradas"
-                    <select on:change=move |event| query.update(|q|q.overtime=match event_target_value(&event).as_str() {
+                    <select prop:value=move ||query.with(|q|match q.overtime {
+                        OvertimeFilter::All=>"", OvertimeFilter::WithOvertime=>"some", OvertimeFilter::Zero=>"zero"
+                    }) on:change=move |event|query.update(|q|q.overtime=match event_target_value(&event).as_str() {
                         "some"=>OvertimeFilter::WithOvertime, "zero"=>OvertimeFilter::Zero, _=>OvertimeFilter::All
                     })>
                         <option value="">"Todos os resultados"</option>
@@ -318,47 +451,20 @@ fn Filters(screen: Screen) -> AnyView {
                     </select>
                 </label>
                 <label class="payroll-field">"Ordenar por"
-                    <select on:change=move |event| query.update(|q|q.sort=match event_target_value(&event).as_str() {
-                        "value"=>Sort::Value,"hours"=>Sort::Hours,_=>Sort::Name
-                    })>
+                    <select prop:value=move ||query.with(|q|match q.sort {Sort::Name=>"name",Sort::Value=>"value",Sort::Hours=>"hours"})
+                        on:change=move |event|query.update(|q|q.sort=match event_target_value(&event).as_str() {
+                            "value"=>Sort::Value, "hours"=>Sort::Hours, _=>Sort::Name
+                        })>
                         <option value="name">"Nome"</option>
                         <option value="value">"Maior valor considerado"</option>
                         <option value="hours">"Maior quantidade de horas"</option>
                     </select>
                 </label>
-                <label class="payroll-field">"Catálogo de rubricas"
-                    <select disabled=move || screen.busy.get()
-                        prop:value=move || query.with(|q| q.catalog_id.map_or_else(||"company".into(), |id|id.to_string()))
-                        on:change=move |event| {
-                            let value=event_target_value(&event);
-                            screen.change_filter(|q| { q.catalog_id=value.parse().ok(); q.reference_profile=false; q.overrides.clear(); });
-                        }>
-                        <option value="company">"Catálogo associado à empresa"</option>
-                        {move || screen.catalog_options.get().catalogs.into_iter().map(|item|view!{
-                            <option value=item.id.to_string()>{format!("{} · {}",item.name,item.source)}</option>
-                        }).collect_view()}
-                    </select>
-                </label>
-                <label class="payroll-field">"Perfil de cálculo"
-                    <select disabled=move || screen.busy.get()
-                        prop:value=move || query.with(|q| if q.reference_profile {"reference".into()}
-                           else { q.profile_id.map_or_else(||"company".into(), |id|id.to_string()) })
-                        on:change=move |event| {
-                            let value=event_target_value(&event);
-                            screen.change_filter(|q| { q.reference_profile=value=="reference"; q.profile_id=value.parse().ok(); q.overrides.clear(); });
-                        }>
-                        <option value="company">"Perfil associado à empresa"</option>
-                        {move || screen.catalog_options.get().profiles.into_iter().map(|item|view!{
-                            <option value=item.id.to_string()>{item.name}</option>
-                        }).collect_view()}
-                        <option value="reference">"Perfil da planilha de referência"</option>
-                    </select>
-                </label>
                 <label class="payroll-field">"Divisor da média"
-                    <select disabled=move || screen.busy.get() on:change=move |event| {
-                        let inclusive=event_target_value(&event)=="inclusive";
-                        screen.change_filter(|q|q.average_method=if inclusive {AverageMethod::Inclusive} else {AverageMethod::Elapsed});
-                    }>
+                    <select prop:value=move ||query.with(|q|if q.average_method==AverageMethod::Inclusive {"inclusive"} else {"elapsed"})
+                        on:change=move |event|query.update(|q|q.average_method=if event_target_value(&event)=="inclusive" {
+                            AverageMethod::Inclusive
+                        } else {AverageMethod::Elapsed})>
                         <option value="elapsed">{AverageMethod::Elapsed.label()}</option>
                         <option value="inclusive">{AverageMethod::Inclusive.label()}</option>
                     </select>
@@ -370,18 +476,11 @@ fn Filters(screen: Screen) -> AnyView {
                         on:input=move |event| screen.percentage.set(event_target_value(&event))/>
                 </label>
             </div>
-            {move || {
-                let count=screen.competences.with(Vec::len);
-                if count > 0 { Some(format!("{count} competências com remuneração efetiva.")) }
-                else if screen.periods_loaded.get() {
-                    Some("Nenhuma competência com remuneração efetiva. Você pode informar um intervalo para consultar pendências ou vínculos cadastrados.".into())
-                } else { None }
-            }.into_view()}
-            <div class="payroll-actions">
-                <button class="primary" disabled=move || screen.busy.get() || screen.period_busy.get()>"Consultar"</button>
-            </div>
-        </form>
-    }.into_any()
+            <p id="consultation-current-status" class="payroll-help">
+                "Filtrar pela situação atual pode excluir remunerações históricas e vínculos ainda não identificados."
+            </p>
+        </details>
+    }
 }
 
 fn worker_name(worker: &Worker) -> String {
@@ -405,6 +504,20 @@ fn coverage(worker: &Worker) -> String {
     }
     if worker.pending {
         descriptions.push("Eventos em reconciliação");
+    }
+    if worker
+        .months
+        .iter()
+        .any(|month| month.coverage == MonthCoverage::ExpectedMissing && !month.pending)
+    {
+        descriptions.push("Remuneração esperada ausente");
+    }
+    if worker
+        .months
+        .iter()
+        .any(|month| month.coverage == MonthCoverage::Unknown && !month.pending)
+    {
+        descriptions.push("Cobertura do vínculo desconhecida");
     }
     if worker.unclassified {
         descriptions.push("Rubricas sem classificação");
@@ -440,25 +553,154 @@ fn hours(figures: Option<&Figures>) -> String {
     )
 }
 
+fn month_coverage(month: &Month) -> &'static str {
+    if month.pending {
+        return "Eventos pendentes de reconciliação";
+    }
+    match month.coverage {
+        MonthCoverage::Effective => "Remuneração efetiva disponível",
+        MonthCoverage::BeforeAdmission => "Antes da admissão",
+        MonthCoverage::AfterTermination => "Após o desligamento",
+        MonthCoverage::BetweenRelationships => "Entre vínculos",
+        MonthCoverage::ExpectedMissing => "Remuneração esperada ausente",
+        MonthCoverage::Unknown => "Cobertura do vínculo desconhecida",
+    }
+}
+
+fn applied_filters(query: &Query) -> String {
+    let group = if query.group == GroupBy::Person {
+        "Por CPF"
+    } else {
+        "Por vínculo"
+    };
+    let coverage = match query.coverage {
+        CoverageFilter::WithRemuneration => "Com remuneração ou evento pendente",
+        CoverageFilter::All => "Inclui cadastrados sem remuneração",
+        CoverageFilter::WithoutRemuneration => "Somente sem remuneração efetiva",
+    };
+    let overtime = match query.overtime {
+        OvertimeFilter::All => "Todos os resultados",
+        OvertimeFilter::WithOvertime => "Com horas ou valores considerados",
+        OvertimeFilter::Zero => "Com zero confirmado",
+    };
+    let sort = match query.sort {
+        Sort::Name => "Nome",
+        Sort::Value => "Maior valor",
+        Sort::Hours => "Maior quantidade de horas",
+    };
+    let mut filters = vec![
+        format!("{} a {}", query.first, query.last),
+        query
+            .status
+            .map(|status| format!("Situação atual · {}", status.label()))
+            .unwrap_or_else(|| "Todas as situações atuais".into()),
+        group.into(),
+        coverage.into(),
+        overtime.into(),
+        format!("Ordem · {sort}"),
+    ];
+    if query.reference_profile {
+        filters.push("Perfil da planilha de referência".into());
+    } else {
+        if query.catalog_id.is_none() {
+            filters.push("Catálogo associado à empresa".into());
+        }
+        if query.profile_id.is_none() {
+            filters.push("Perfil associado à empresa".into());
+        }
+    }
+    for (label, term) in [
+        ("Nome", &query.name),
+        ("CPF", &query.cpf),
+        ("Matrícula", &query.matricula),
+    ] {
+        if !term.trim().is_empty() {
+            filters.push(format!("{label} · {}", term.trim()));
+        }
+    }
+    if let Some(rate) = query
+        .rate
+        .or_else(|| query.reference_profile.then(|| Decimal::new(45, 3)))
+    {
+        let percentage = (rate * Decimal::from(100)).normalize();
+        filters.push(format!(
+            "Percentual · {}%",
+            number(percentage, percentage.scale())
+        ));
+    }
+    if !query.overrides.is_empty() {
+        filters.push(format!("Ajustes temporários · {}", query.overrides.len()));
+    }
+    filters.join(" · ")
+}
+
+fn average_reasons(report: &Report) -> String {
+    let mut reasons = Vec::new();
+    if report.unclassified {
+        reasons.push("rubricas a revisar".into());
+    }
+    if report.coverage.expected_missing > 0 {
+        reasons.push(format!(
+            "remuneração esperada ausente em {} trabalhador-mês",
+            report.coverage.expected_missing
+        ));
+    }
+    if report.coverage.unknown > 0 {
+        reasons.push(format!(
+            "cobertura do vínculo desconhecida em {} trabalhador-mês",
+            report.coverage.unknown
+        ));
+    }
+    if report.pending_company {
+        reasons.push("eventos pendentes".into());
+    }
+    if report.coverage.missing_quantities {
+        reasons.push("quantidades de horas ausentes".into());
+    }
+    format!("Médias parciais. {}.", reasons.join(" · "))
+}
+
 #[component]
 fn Results(screen: Screen, report: Report) -> impl IntoView {
     let page = report.page;
     let page_count = report.page_count;
     let company = report.company.name.clone();
     let pending = report.pending_company;
+    let applied = screen.applied.get_untracked();
     let report = std::sync::Arc::new(report);
     view! {
         <section class="payroll-card registry-step">
             <h2>{company}</h2>
+            <div class="consultation-applied">
+                <strong>"Filtros aplicados"</strong>
+                {applied.as_ref().map(|query|view!{<p>{applied_filters(query)}</p>})}
+                {applied.as_ref().is_some_and(|query|query.status.is_some()).then(||view!{
+                    <p class="notice">"A situação atual do vínculo restringe este resultado e pode excluir remunerações históricas válidas."</p>
+                })}
+            </div>
+            {move || {
+                if screen.busy.get() {
+                    Some("Consulta em andamento. Exibindo o resultado anterior enquanto o novo é carregado.")
+                } else if screen.report_failed.get() {
+                    Some("A nova consulta falhou. Exibindo o resultado anterior.")
+                } else if screen.stale() {
+                    Some("Filtros alterados. Exibindo o resultado anterior até você consultar novamente.")
+                } else { None }
+            }.map(|warning|view!{<p role="status" class="notice">{warning}</p>})}
             <p>{format!("{} resultados · {} com remuneração efetiva", report.worker_count, report.workers_with_remuneration)}</p>
             <p>{format!("{} · Divisor mensal: {}",report.average_method.label(),report.monthly_divisor)}</p>
             {report.catalogs.iter().map(|entry|view!{<p>{format!("{} · {} · {} · {} a {}",entry.catalog,entry.source,
                 entry.profile.as_deref().unwrap_or("Perfil não definido"),entry.first,entry.last)}</p>}).collect_view()}
-            {report.unclassified.then(||view!{<p class="notice">"Há rubricas sem classificação. Os resultados são parciais. "
-                <A href=format!("/esocial/rubricas?empresa={}",report.company.id)>"Associe um catálogo e configure o perfil"</A>
-                " ou ajuste as inclusões desta consulta."</p>})}
+            {report.unclassified.then(||view!{<details class="consultation-rules notice">
+                <summary>"Rubricas a revisar. Os resultados são parciais."</summary>
+                <p><A href=format!("/esocial/rubricas?empresa={}",report.company.id)>"Revisar catálogo e perfil"</A>
+                    " ou use as inclusões temporárias desta consulta."</p>
+                <ul>{report.classification_issues.iter().map(|issue|view!{
+                    <li>{rubric_label(&issue.key,issue.reason.label())} " · " {issue.periods.join(", ")}</li>
+                }).collect_view()}</ul>
+            </details>})}
             {report.average.as_ref().is_some_and(|average|average.provisional).then(||view!{
-                <p class="notice">"Médias parciais. A cobertura, as classificações ou as quantidades disponíveis estão incompletas."</p>})}
+                <p class="notice">{average_reasons(&report)}</p>})}
             {pending.then(||view!{<p class="notice">"A empresa tem eventos pendentes ou conflitantes neste intervalo. Os totais usam os eventos efetivos disponíveis."</p>})}
             <details class="consultation-rules" open=move || screen.rules_open.get()
               on:toggle=move |event| {
@@ -480,10 +722,10 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
                 Tab::Percentage => view!{<PercentageTable report=report.clone() screen/>}.into_any(),
             }}
             <div class="payroll-actions">
-                <button type="button" class="registry-secondary" disabled=move || page <= 1 || screen.busy.get()
+                <button type="button" class="registry-secondary" disabled=move || { page <= 1 || screen.result_controls_disabled() }
                     on:click=move |_|screen.page(page.saturating_sub(1))>"Anterior"</button>
                 <span>{format!("Página {page} de {page_count}")}</span>
-                <button type="button" class="registry-secondary" disabled=move || page >= page_count || screen.busy.get()
+                <button type="button" class="registry-secondary" disabled=move || { page >= page_count || screen.result_controls_disabled() }
                     on:click=move |_|screen.page(page+1)>"Próxima"</button>
             </div>
         </section>
@@ -493,21 +735,38 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
 #[component]
 fn Rules(screen: Screen, columns: Vec<Rubric>) -> impl IntoView {
     view! {<div class="payroll-table-wrap"><table class="payroll-table">
-        <thead><tr><th scope="col">"Rubrica"</th><th scope="col">"Incluir valor"</th><th scope="col">"Contar horas"</th></tr></thead>
+        <thead><tr><th scope="col">"Rubrica"</th><th scope="col">"Incluir valor"</th><th scope="col">"Contar horas"</th>
+            <th scope="col">"Classificação"</th></tr></thead>
         <tbody>{columns.into_iter().map(|rubric| {
             let value_rule=rubric.clone();
             let hours_rule=rubric.clone();
             let label=rubric_label(&rubric.key, &rubric.description);
             let value_label=format!("Incluir valor de {label}");
             let hours_label=format!("Contar horas de {label}");
+            let scope = rubric.scope;
             view! {<tr><th scope="row">{label}{rubric.mixed.then_some(" (varia por competência)")}</th>
-                <td><input type="checkbox" aria-label=value_label checked=rubric.include_value disabled=move || screen.busy.get()
-                    on:change=move |event|screen.change_rule(value_rule.clone(),true,event_target_checked(&event))/></td>
-                <td><input type="checkbox" aria-label=hours_label checked=rubric.count_hours disabled=move || screen.busy.get()
-                    on:change=move |event|screen.change_rule(hours_rule.clone(),false,event_target_checked(&event))/></td>
+                <td><input type="checkbox" aria-label=value_label checked=rubric.include_value disabled=move || screen.result_controls_disabled()
+                    on:change=move |event|screen.change_rule(value_rule.clone(),Some(true),event_target_checked(&event))/></td>
+                <td><input type="checkbox" aria-label=hours_label checked=rubric.count_hours disabled=move || screen.result_controls_disabled()
+                    on:change=move |event|screen.change_rule(hours_rule.clone(),Some(false),event_target_checked(&event))/></td>
+                <td>{scope_label(scope)}
+                    {(scope == RubricScope::NeedsReview).then(||view!{
+                        <button type="button" class="registry-secondary" disabled=move ||screen.result_controls_disabled()
+                            on:click=move |_|screen.change_rule(rubric.clone(),None,false)>"Excluir desta consulta"</button>
+                    })}
+                </td>
             </tr>}
         }).collect_view()}</tbody>
     </table></div>}
+}
+
+fn scope_label(scope: RubricScope) -> &'static str {
+    match scope {
+        RubricScope::Included => "Incluída",
+        RubricScope::Excluded => "Excluída por regra",
+        RubricScope::OutsideScope => "Fora do escopo",
+        RubricScope::NeedsReview => "Revisar",
+    }
 }
 
 fn rubric_label(key: &RubricKey, description: &str) -> String {
@@ -520,7 +779,7 @@ fn rubric_label(key: &RubricKey, description: &str) -> String {
 #[component]
 fn WorkerButton(screen: Screen, worker: Worker) -> impl IntoView {
     let name = worker_name(&worker);
-    view! {<button type="button" class="registry-choice" disabled=move ||screen.busy.get()
+    view! {<button type="button" class="registry-choice" disabled=move ||screen.result_controls_disabled()
     on:click=move |_|screen.worker(worker.key.clone())>{name}</button>}
 }
 
@@ -535,7 +794,7 @@ fn MonthlyTable(report: std::sync::Arc<Report>, screen: Screen) -> impl IntoView
         <tbody>{report.workers.iter().map(|worker|view!{<tr>
             <th scope="row"><WorkerButton screen worker=worker.clone()/></th>
             <td>{formatted_cpf(&worker.key)}</td><td>{worker.matriculas.join(", ")}</td>
-            {worker.months.iter().map(|month|view!{<td>{amount(month.figures.as_ref())}
+            {worker.months.iter().map(|month|view!{<td title=month_coverage(month)>{amount(month.figures.as_ref())}
                 {month.pending.then_some(" · pendente")}</td>}).collect_view()}
             <td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td>{average_cells(worker.average.as_ref(), report.monthly_divisor)}<td>{coverage(worker)}</td>
         </tr>}).collect_view()}</tbody>
@@ -543,7 +802,7 @@ fn MonthlyTable(report: std::sync::Arc<Report>, screen: Screen) -> impl IntoView
             {report.monthly_totals.iter().map(|month|view!{<td>{amount(month.figures.as_ref())}<br/>{hours(month.figures.as_ref())} " h"</td>}).collect_view()}
             <td>{amount(report.totals.as_ref())}</td><td>{hours(report.totals.as_ref())}</td>{average_cells(report.average.as_ref(), report.monthly_divisor)}<td></td>
         </tr></tfoot>
-    </table><p class="payroll-help">"— indica ausência de remuneração efetiva."</p></div>}
+    </table><p class="payroll-help">"Abra os detalhes do trabalhador para conferir o motivo de uma competência sem remuneração."</p></div>}
 }
 
 fn average_value(average: Option<&MonthlyAverage>, monetary: bool) -> String {
@@ -658,7 +917,7 @@ fn WorkerDetail(screen: Screen, detail: Detail, divisor: u32) -> impl IntoView {
             <caption>"Remuneração por competência e rubrica"</caption>
             <thead><tr><th scope="col">"Competência"</th><th scope="col">"Código / tabela"</th><th scope="col">"Descrição"</th>
                 <th scope="col">"Quantidade original"</th><th scope="col">"Valor original"</th><th scope="col">"Incluir valor"</th>
-                <th scope="col">"Contar horas"</th><th scope="col">"Valor considerado"</th><th scope="col">"Horas consideradas"</th>
+                <th scope="col">"Contar horas"</th><th scope="col">"Classificação"</th><th scope="col">"Valor considerado"</th><th scope="col">"Horas consideradas"</th>
             </tr></thead>
             <tbody>{worker.months.iter().map(|month| {
                 let rows=detail.lines.iter().filter(|line|line.period==month.period).map(|line| {
@@ -669,12 +928,13 @@ fn WorkerDetail(screen: Screen, detail: Detail, divisor: u32) -> impl IntoView {
                     view!{<tr><td>{line.period.clone()}</td>
                         <td>{line.rubric.table.as_ref().map_or_else(||line.rubric.code.clone(),|table|format!("{} / {table}",line.rubric.code))}</td>
                         <td>{line.description.clone()}</td><td>{quantity}</td><td>{currency(line.raw_value)}</td><td>{yes_no(line.include_value)}</td>
-                        <td>{yes_no(line.count_hours)}</td><td>{amount(Some(&line.figures))}</td><td>{hours(Some(&line.figures))}</td></tr>}
+                        <td>{yes_no(line.count_hours)}</td><td>{scope_label(line.scope)}</td>
+                        <td>{amount(Some(&line.figures))}</td><td>{hours(Some(&line.figures))}</td></tr>}
                 }).collect_view();
-                view!{{rows}<tr><th scope="row" colspan="7">{format!("Subtotal {}{}",month.period,if month.pending {" · eventos pendentes"}else if month.figures.is_none() {" · sem remuneração efetiva"}else{""})}</th>
+                view!{{rows}<tr><th scope="row" colspan="8">{format!("Subtotal {} · {}",month.period,month_coverage(month))}</th>
                     <td>{amount(month.figures.as_ref())}</td><td>{hours(month.figures.as_ref())}</td></tr>}
             }).collect_view()}</tbody>
-            <tfoot><tr><th scope="row" colspan="7">"Total do período"</th><td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td></tr></tfoot>
+            <tfoot><tr><th scope="row" colspan="8">"Total do período"</th><td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td></tr></tfoot>
         </table></div>
         {(!detail.sources.is_empty()).then(||view!{<details><summary>"Eventos efetivos de origem"</summary>
             <ul>{detail.sources.into_iter().map(|source|view!{<li>{format!("{} · Evento {} · Recibo {} · Importação {}",
