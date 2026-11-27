@@ -26,6 +26,11 @@ struct Pending {
     demonstrative: Option<String>,
     issue: String,
     effective: bool,
+    event_type: Option<String>,
+    event_date: Option<String>,
+    evidence_name: Option<String>,
+    evidence_birth: Option<String>,
+    import_id: Option<String>,
 }
 
 #[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
@@ -89,7 +94,7 @@ pub(crate) fn PendingPage() -> AnyView {
             {move || queue.get().map(|page|view!{
                 {page.items.is_empty().then_some("Nenhuma pendência encontrada nesta página.")}
                 <div class="payroll-table-wrap"><table class="payroll-table">
-                    <thead><tr><th scope="col">"Empresa / trabalhador"</th><th scope="col">"Competência"</th>
+                    <thead><tr><th scope="col">"Empresa / trabalhador"</th><th scope="col">"Competência / data"</th>
                         <th scope="col">"Origem"</th><th scope="col">"Situação"</th><th scope="col">"Ações"</th></tr></thead>
                     <tbody>{page.items.into_iter().map(|item|view!{<PendingRow item screen/>}).collect_view()}</tbody>
                 </table></div>
@@ -115,6 +120,39 @@ fn label(issue: &str) -> &'static str {
         "invalid_accepted_document" => "Evento aceito com dados inválidos",
         "invalid_scope" => "Identificação do evento inválida",
         "missing_reference" | "missing_target" => "Evento relacionado ausente",
+        "missing_target_receipt" => {
+            "Recibo do evento original ausente. Confira os arquivos anteriores."
+        }
+        "missing_reference_receipt" | "invalid_receipt_reference" => {
+            "Referência ao recibo ausente ou inválida"
+        }
+        "unverified_receipt" => "Recebimento pelo eSocial sem comprovação",
+        "invalid_employer_or_environment"
+        | "receipt_employer_mismatch"
+        | "receipt_environment_mismatch"
+        | "receipt_event_mismatch" => "Empregador ou ambiente diverge no evento ou no recibo",
+        "invalid_worker_cpf" | "invalid_matricula" => "CPF ou matrícula do evento inválido",
+        "invalid_effective_date" | "event_outside_relationship" => {
+            "Data do evento inválida ou fora da vigência do vínculo"
+        }
+        "invalid_contract_amount" => "Salário ou jornada do evento inválido",
+        "person_missing_name" => "O evento não identifica o nome do trabalhador",
+        "person_conflicting_names" | "person_registry_name_conflict" => {
+            "Nome do trabalhador divergente. Revise o cadastro."
+        }
+        "person_conflicting_birth_dates" | "person_registry_birth_conflict" => {
+            "Data de nascimento divergente. Revise o cadastro."
+        }
+        "relationship_missing" => "Vínculo sem admissão identificada",
+        "relationship_conflict" | "relationship_ambiguous" => {
+            "Matrícula com vínculos conflitantes. Revise o cadastro."
+        }
+        "relationship_admission_conflict" => "Admissão do evento diverge do cadastro",
+        "relationship_termination_conflict" | "relationship_competing_terminations" => {
+            "Datas de desligamento divergentes"
+        }
+        "contract_registry_conflict" => "Dados contratuais divergem do cadastro confirmado",
+        "incompatible_receipt_scope" => "Recibo referenciado pertence a outro escopo",
         _ => "Reconciliação a revisar",
     }
 }
@@ -144,6 +182,7 @@ fn PendingRow(item: Pending, screen: Screen) -> AnyView {
         );
     let source = item.group.map(|group| (item.hash, group));
     let info = [
+        item.event_type,
         item.matricula.map(|value| format!("Matrícula {value}")),
         item.category.map(|value| format!("Categoria {value}")),
         item.demonstrative
@@ -157,12 +196,14 @@ fn PendingRow(item: Pending, screen: Screen) -> AnyView {
         <tr>
             <th scope="row">{item.company.unwrap_or_else(||"Empresa a vincular".into())}
                 <small class="payroll-partial">{item.worker} {cpf}</small>
+                {item.evidence_name.map(|name| view! { <small class="payroll-partial">{format!("Nome no evento: {name}")}</small> })}
+                {item.evidence_birth.map(|date| view! { <small class="payroll-partial">{format!("Nascimento no evento: {date}")}</small> })}
             </th>
-            <td>{item.competence}</td><td>{info}</td><td>{label(&item.issue)}</td>
+            <td>{item.competence.or(item.event_date)}</td><td>{info}</td><td>{label(&item.issue)}</td>
             <td class="ingest-outcome">
                 {registry.map(|href|view!{<A href=href>"Revisar cadastro"</A>})}
-                {(item.company_id.is_none() && item.effective).then(||view!{<A href="/empresas">"Revisar empresas"</A>})}
-                {(!item.effective).then(||view!{<A href="/esocial/importacoes">"Conferir importações"</A>})}
+                {(item.company_id.is_none() && item.issue == "company_unresolved").then(||view!{<A href="/empresas">"Revisar empresas"</A>})}
+                {(!item.effective).then(||view!{<A href=item.import_id.map(|id| format!("/esocial/importacoes#importacao-{id}")).unwrap_or_else(|| "/esocial/importacoes".into())>"Conferir importações"</A>})}
                 {source.filter(|_|attach).map(|(hash,group)|view!{<LinkRelationship hash group screen/>})}
             </td>
         </tr>

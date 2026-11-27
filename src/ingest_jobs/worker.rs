@@ -1,7 +1,7 @@
 use super::{repository as db, storage, Config};
 use anyhow::{Context, Result};
 use module_esocial::{
-    ingestion::{index, Progress, SourceDocument},
+    ingestion::{index_source, Progress, SourceDocument},
     model::ErrorCode,
     payroll::ProcessingError,
 };
@@ -333,23 +333,30 @@ async fn import(
         *database += at.elapsed();
     }
     let scratch = config.store.root.clone();
+    let cadastral_only = job.cadastral_only;
     let (send, mut receive) = mpsc::channel::<(Vec<SourceDocument>, Progress)>(2);
     let parse = tokio::task::spawn_blocking(move || {
         let mut buffer = Vec::with_capacity(BATCH);
         let mut buffered_bytes = 0;
-        let progress = index(file, limit, &scratch, |document, progress| {
-            buffered_bytes += document.xml_bytes as usize;
-            buffer.push(document);
-            if buffer.len() >= BATCH || buffered_bytes >= 2 * 1024 * 1024 {
-                send.blocking_send((
-                    std::mem::replace(&mut buffer, Vec::with_capacity(BATCH)),
-                    progress,
-                ))
-                .map_err(|_| anyhow::anyhow!("import receiver stopped"))?;
-                buffered_bytes = 0;
-            }
-            Ok(())
-        })?;
+        let progress = index_source(
+            file,
+            limit,
+            &scratch,
+            cadastral_only,
+            |document, progress| {
+                buffered_bytes += document.xml_bytes as usize;
+                buffer.push(document);
+                if buffer.len() >= BATCH || buffered_bytes >= 2 * 1024 * 1024 {
+                    send.blocking_send((
+                        std::mem::replace(&mut buffer, Vec::with_capacity(BATCH)),
+                        progress,
+                    ))
+                    .map_err(|_| anyhow::anyhow!("import receiver stopped"))?;
+                    buffered_bytes = 0;
+                }
+                Ok(())
+            },
+        )?;
         if !buffer.is_empty() {
             send.blocking_send((buffer, progress))
                 .map_err(|_| anyhow::anyhow!("import receiver stopped"))?;
@@ -370,9 +377,16 @@ async fn import(
         .map_err(|_| AttemptError::interruption())?
         .map_err(AttemptError::parse)?;
     let at = Instant::now();
-    db::complete(conn, job, progress)
-        .await
-        .map_err(|_| AttemptError::database())?;
+    db::complete(conn, job, progress).await.map_err(|error| {
+        if error.to_string() == "cadastral_reconciliation_limit" {
+            AttemptError {
+                code: "cadastral_reconciliation_limit",
+                retry: false,
+            }
+        } else {
+            AttemptError::database()
+        }
+    })?;
     *database += at.elapsed();
     Ok(())
 }

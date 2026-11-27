@@ -296,10 +296,8 @@ const RELATIONSHIP_SQL: &str =
     "SELECT r.id,r.person_id,r.establishment_id,r.matricula,r.admission,r.termination,r.manually_confirmed,
       s.status,s.source AS status_source,o.source_hash AS observation,o.source AS observation_source
      FROM esocial.employment_relationships r
-     LEFT JOIN LATERAL (SELECT status,source FROM esocial.employment_status_history
-                        WHERE relationship_id=r.id ORDER BY id DESC LIMIT 1) s ON true
-     LEFT JOIN LATERAL (SELECT source_hash,source FROM esocial.contract_observations
-                        WHERE relationship_id=r.id ORDER BY observed_on DESC,id DESC LIMIT 1) o ON true ";
+     LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id
+     LEFT JOIN esocial.current_contract_observation o ON o.relationship_id=r.id ";
 
 pub async fn person(conn: &mut PgConnection, cpf: &str) -> Result<Option<PersonRow>> {
     Ok(sqlx::query_as(
@@ -401,8 +399,8 @@ pub async fn workers(
           e.kind AS establishment_kind,e.number AS establishment_number,s.status,o.salary,o.weekly_hours,o.details
          FROM esocial.employment_relationships r JOIN core.people p ON p.id=r.person_id JOIN core.companies c ON c.id=r.company_id
          LEFT JOIN core.company_identifiers i ON i.company_id=c.id LEFT JOIN core.establishments e ON e.id=r.establishment_id
-         LEFT JOIN LATERAL (SELECT status FROM esocial.employment_status_history WHERE relationship_id=r.id ORDER BY id DESC LIMIT 1) s ON true
-         LEFT JOIN LATERAL (SELECT salary,weekly_hours,details FROM esocial.contract_observations WHERE relationship_id=r.id ORDER BY observed_on DESC,id DESC LIMIT 1) o ON true
+         LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id
+         LEFT JOIN esocial.current_contract_observation o ON o.relationship_id=r.id
          WHERE ($1::bigint IS NULL OR c.id=$1) AND ($2::text IS NULL OR coalesce(s.status,'undefined')=$2)
            AND ($3='' OR strpos(lower(p.name),lower($3))>0 OR strpos(p.cpf,$5)>0 OR strpos(lower(r.matricula),lower($3))>0)
            AND ($4::bigint IS NULL OR r.id=$4)
@@ -512,11 +510,21 @@ async fn write_worker(conn: &mut PgConnection, change: Change<'_>) -> Result<i64
     let relationship_confirmed = manual || evidence.relationship;
     let person_id = if let Some(id) = person {
         if manual && relationship.is_some() {
-            sqlx::query("UPDATE core.people SET cpf=$2,name=$3,birth_date=$4,manually_confirmed=true WHERE id=$1")
-                .bind(id).bind(&worker.cpf).bind(&worker.name).bind(worker.birth).execute(&mut *conn).await?;
+            sqlx::query(
+                "UPDATE core.people SET cpf=$2,name=$3,birth_date=$4,manually_confirmed=true,
+                   cadastral_name_event=NULL,cadastral_birth_event=NULL WHERE id=$1",
+            )
+            .bind(id)
+            .bind(&worker.cpf)
+            .bind(&worker.name)
+            .bind(worker.birth)
+            .execute(&mut *conn)
+            .await?;
         } else {
             sqlx::query(
                 "UPDATE core.people SET name=coalesce($2,name),birth_date=coalesce($3,birth_date),
+                         cadastral_name_event=CASE WHEN $4 OR ($2 IS NOT NULL AND name IS DISTINCT FROM $2) THEN NULL ELSE cadastral_name_event END,
+                         cadastral_birth_event=CASE WHEN $4 OR ($3 IS NOT NULL AND birth_date IS DISTINCT FROM $3) THEN NULL ELSE cadastral_birth_event END,
                          manually_confirmed=manually_confirmed OR $4 WHERE id=$1 AND
                          (name,birth_date,manually_confirmed) IS DISTINCT FROM
                          (coalesce($2,name),coalesce($3,birth_date),manually_confirmed OR $4)",
@@ -539,12 +547,16 @@ async fn write_worker(conn: &mut PgConnection, change: Change<'_>) -> Result<i64
             matricula=CASE WHEN $6 THEN $3 ELSE coalesce($3,matricula) END,
             admission=CASE WHEN $6 THEN $4 ELSE coalesce($4,admission) END,
             termination=CASE WHEN $6 THEN $5 ELSE coalesce($5,termination) END,
-            manually_confirmed=manually_confirmed OR $7 WHERE id=$1 AND
+            cadastral_admission_event=CASE WHEN $7 OR ($4 IS NOT NULL AND admission IS DISTINCT FROM $4) THEN NULL ELSE cadastral_admission_event END,
+            cadastral_termination_event=CASE WHEN $7 OR ($5 IS NOT NULL AND termination IS DISTINCT FROM $5) THEN NULL ELSE cadastral_termination_event END,
+            manually_confirmed=manually_confirmed OR $7,
+            cadastral_inactive=CASE WHEN $7 THEN false ELSE cadastral_inactive END WHERE id=$1 AND
+            (($7 AND cadastral_inactive) OR
             (establishment_id,matricula,admission,termination,manually_confirmed) IS DISTINCT FROM
             (CASE WHEN $6 THEN $2 ELSE coalesce($2,establishment_id) END,
              CASE WHEN $6 THEN $3 ELSE coalesce($3,matricula) END,
              CASE WHEN $6 THEN $4 ELSE coalesce($4,admission) END,
-                   CASE WHEN $6 THEN $5 ELSE coalesce($5,termination) END,manually_confirmed OR $7)")
+                   CASE WHEN $6 THEN $5 ELSE coalesce($5,termination) END,manually_confirmed OR $7))")
             .bind(id).bind(site).bind(&worker.matricula).bind(worker.admission).bind(worker.termination)
             .bind(manual).bind(relationship_confirmed).execute(&mut *conn).await?;
         id
@@ -573,8 +585,8 @@ async fn write_worker(conn: &mut PgConnection, change: Change<'_>) -> Result<i64
             None
         };
         sqlx::query("INSERT INTO esocial.employment_status_history(relationship_id,status,effective_on,source,import_id)
-         SELECT $1,$2,$3,$4,$5 WHERE (SELECT status FROM esocial.employment_status_history WHERE relationship_id=$1 ORDER BY id DESC LIMIT 1)
-         IS DISTINCT FROM $2 OR ($4='manual' AND (SELECT source FROM esocial.employment_status_history WHERE relationship_id=$1 ORDER BY id DESC LIMIT 1) IS DISTINCT FROM $4)")
+         SELECT $1,$2,$3,$4,$5 WHERE (SELECT status FROM esocial.current_employment_status WHERE relationship_id=$1)
+         IS DISTINCT FROM $2 OR ($4='manual' AND (SELECT source FROM esocial.current_employment_status WHERE relationship_id=$1) IS DISTINCT FROM $4)")
             .bind(relationship_id).bind(status.key()).bind(effective).bind(source).bind(import).execute(&mut *conn).await?;
     }
     if has_observation(worker) {
@@ -766,10 +778,17 @@ pub async fn save_person(pool: &PgPool, edit: PersonEdit) -> Result<Person> {
     let mut tx = begin(pool).await?;
     let row = if let Some(id) = edit.id {
         sqlx::query_as::<_, PersonRow>(
-            "UPDATE core.people SET name=$3,birth_date=$4,manually_confirmed=true WHERE id=$1 AND cpf=$2
-             RETURNING id,cpf,name,birth_date,manually_confirmed"
-        ).bind(id).bind(&cpf).bind(name).bind(birth).fetch_optional(&mut *tx).await?
-            .ok_or(Problem::missing("Pessoa não encontrada para este CPF."))?
+            "UPDATE core.people SET name=$3,birth_date=$4,manually_confirmed=true,
+             cadastral_name_event=NULL,cadastral_birth_event=NULL WHERE id=$1 AND cpf=$2
+             RETURNING id,cpf,name,birth_date,manually_confirmed",
+        )
+        .bind(id)
+        .bind(&cpf)
+        .bind(name)
+        .bind(birth)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Problem::missing("Pessoa não encontrada para este CPF."))?
     } else {
         if person(&mut tx, &cpf).await?.is_some() {
             return Err(Problem::conflict(

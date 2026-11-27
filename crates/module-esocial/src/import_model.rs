@@ -26,6 +26,18 @@ pub struct ImportSummary {
     pub file_name: Option<String>,
     pub retained: bool,
     pub publication: Option<Publication>,
+    #[serde(default)]
+    pub cadastral_only: bool,
+    #[serde(default)]
+    pub cadastral: Option<CadastralSummary>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CadastralSummary {
+    pub found: usize,
+    pub new: u64,
+    pub effective: usize,
+    pub pending: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

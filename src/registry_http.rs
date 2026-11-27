@@ -1,4 +1,5 @@
 mod repository;
+pub(crate) use repository::WRITE_LOCK as REGISTRY_WRITE_LOCK;
 mod review;
 
 use axum::{

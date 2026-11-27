@@ -23,6 +23,8 @@ pub mod rubrics;
 
 #[cfg(feature = "processing")]
 pub mod business;
+#[cfg(feature = "processing")]
+pub mod cadastral;
 
 #[cfg(all(test, feature = "processing"))]
 #[path = "../../../tests/support/remuneration.rs"]

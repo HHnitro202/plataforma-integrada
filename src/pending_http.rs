@@ -43,20 +43,37 @@ async fn list(
                 e.matricula,e.category,e.demonstrative,e.identity_state
          ), combined AS (
             SELECT g.xml_hash AS hash,g.declaration_group AS group,g.company_id,g.cpf,g.competence,
-                g.matricula,g.category,g.demonstrative,g.identity_state AS issue,TRUE AS effective
+                g.matricula,g.category,g.demonstrative,g.identity_state AS issue,TRUE AS effective,
+                NULL::text AS event_type,NULL::text AS event_date,NULL::text AS evidence_name,
+                NULL::text AS evidence_birth,NULL::uuid AS import_id
              FROM pending_groups g
             UNION ALL
             SELECT e.xml_hash,NULL,c.company_id,e.cpf,e.competence,NULL,NULL,NULL,
-                coalesce(e.header->>'issue',d.reason,d.state),FALSE
+                coalesce(e.header->>'issue',d.reason,d.state),FALSE,NULL,NULL,NULL,NULL,NULL
              FROM esocial.remuneration_decisions d
              JOIN esocial.remuneration_events e USING(xml_hash)
              LEFT JOIN core.company_identifiers c ON c.kind=e.employer_kind AND c.number=e.employer_number
              WHERE d.state IN ('pending','conflict') AND (e.environment='1' OR e.environment IS NULL)
+            UNION ALL
+            SELECT e.xml_hash,NULL,c.company_id,e.cpf,NULL,e.evidence->>'matricula',NULL,NULL,
+                i.reason,FALSE,
+                CASE WHEN e.evidence #>> '{header,kind}'='exclusion' THEN 'S-3000'
+                     ELSE 'S-'||(e.evidence #>> '{header,assessment}') END,
+                e.evidence->>'effective_on',e.evidence->>'name',e.evidence->>'birth',e.first_import_id
+             FROM esocial.cadastral_events e
+             JOIN esocial.cadastral_decisions d USING(xml_hash)
+             LEFT JOIN core.company_identifiers c ON c.kind=e.employer_kind AND c.number=e.employer_number
+             JOIN LATERAL (
+                SELECT coalesce(e.evidence #>> '{header,issue}',d.reason,d.state) AS reason
+                WHERE d.state IN ('pending','conflict')
+                UNION SELECT code FROM esocial.cadastral_issues i WHERE i.xml_hash=e.xml_hash
+             ) i ON true
+             WHERE e.environment='1' OR e.environment IS NULL
          ), page AS (
            SELECT h.*,c.legal_name AS company,p.name AS worker
            FROM combined h LEFT JOIN core.companies c ON c.id=h.company_id
            LEFT JOIN core.people p ON p.cpf=h.cpf
-           ORDER BY h.competence DESC NULLS LAST,h.hash,h.group LIMIT 51 OFFSET $1
+           ORDER BY coalesce(h.competence,h.event_date) DESC NULLS LAST,h.hash,h.group,h.issue LIMIT 51 OFFSET $1
          ) SELECT to_jsonb(page) FROM page",
     ).bind(offset).fetch_all(&pool).await?;
     let more = items.len() > 50;
@@ -87,9 +104,8 @@ async fn relationships(
     let rows = sqlx::query_scalar(&format!("WITH scope AS ({SCOPE}), choices AS (
         SELECT DISTINCT r.id,r.matricula,r.admission,r.termination,s.status FROM scope e
         JOIN esocial.employment_relationships r ON r.company_id=e.company_id AND r.person_id=e.person_id
-          AND (e.matricula IS NULL OR r.matricula=e.matricula)
-        LEFT JOIN LATERAL (SELECT status FROM esocial.employment_status_history s
-              WHERE relationship_id=r.id ORDER BY id DESC LIMIT 1) s ON true ORDER BY r.id LIMIT 101)
+          AND NOT r.cadastral_inactive AND (e.matricula IS NULL OR r.matricula=e.matricula)
+        LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id ORDER BY r.id LIMIT 101)
         SELECT to_jsonb(choices) FROM choices"))
         .bind(source.hash).bind(source.group).fetch_all(&pool).await?;
     if rows.len() > 100 {
@@ -117,7 +133,7 @@ async fn resolve(
     let inserted=sqlx::query("INSERT INTO esocial.remuneration_relationship_resolution(xml_hash,ordinal,relationship_id)
       SELECT p.xml_hash,p.ordinal,r.id FROM esocial.effective_remuneration p
       JOIN esocial.employment_relationships r ON r.id=$3 AND r.person_id=p.person_id AND r.company_id=p.company_id
-         AND (p.matricula IS NULL OR p.matricula=r.matricula)
+         AND NOT r.cadastral_inactive AND (p.matricula IS NULL OR p.matricula=r.matricula)
       WHERE p.xml_hash=$1 AND p.declaration_group=$2 AND p.environment='1'
           AND p.identity_state IN ('matricula_missing','relationship_unresolved')
       ON CONFLICT DO NOTHING")

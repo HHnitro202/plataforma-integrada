@@ -332,6 +332,11 @@ Open [Pendências](http://127.0.0.1:8080/esocial/pendencias) to review unresolve
 
 Use **Reprocessar importação** on a row with an available copy. This creates a new job linked to the previous row and reuses its retained source bytes. No storage duplicate is created. The worker rechecks the source digest and reconciles with previously published data. Migration 0006 only adds tracking fields and does not replay history. Files used only in the stateless preview must be supplied again.
 
+Migration `0010_esocial_cadastral_registry` enables registry evidence from accepted S-2200, S-2205, S-2206 and S-2299 events and applicable S-3000 exclusions. Apply it through `--migrate` with the database owner, then restart the web application and import processor. New imports apply cadastral evidence automatically.
+
+To recover an older retained archive, open **eSocial → Histórico** and choose **Recuperar cadastro do eSocial** on its row. This queues a linked recovery that verifies the retained file and updates the registry without replaying remuneration. A repeat is safe. Review conflicts and missing receipts under **Pendências**. An accepted S-2205 with a missing original can supply a provisional name, but the event stays pending and does not establish an employment relationship. A company without a registered employer identifier must be linked in the registry before recovering its evidence. If the managed source is missing, submit the original again.
+
+
 | Setting | Default | Purpose |
 | --- | ---: | --- |
 | `ESOCIAL_JOB_UPLOAD_MAX_BYTES` | 256 MiB | Maximum uploaded or copied source size, up to 2 GiB |

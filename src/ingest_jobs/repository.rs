@@ -9,6 +9,8 @@ type Result<T> = std::result::Result<T, sqlx::Error>;
 
 pub(super) const QUOTA_LOCK: i64 = 21121;
 const KIND: &str = "esocial.archive";
+// Older workers can keep processing ordinary imports during a rolling upgrade.
+const CADASTRAL_BACKFILL_KIND: &str = "esocial.cadastral-backfill";
 
 pub async fn reserve(
     pool: &PgPool,
@@ -106,6 +108,7 @@ pub struct Job {
     pub attempts: i32,
     pub max_attempts: i32,
     pub retained_source_id: Option<Uuid>,
+    pub cadastral_only: bool,
 }
 
 pub async fn candidates(
@@ -115,12 +118,14 @@ pub async fn candidates(
     sqlx::query_as(
         "SELECT q.id, (i.source_bytes IS NULL OR i.source_hash IS NULL)
         FROM jobs.queue q JOIN esocial.archive_imports i ON i.job_id=q.id
-        WHERE q.kind='esocial.archive' AND q.status='queued' AND
+        WHERE q.kind IN ($2,$3) AND q.status='queued' AND
         (i.state='running' OR (i.state='queued' AND i.available_at<=now()))
         AND ($1 OR (i.source_bytes IS NOT NULL AND i.source_hash IS NOT NULL))
         ORDER BY q.id LIMIT 32",
     )
     .bind(allow_directory)
+    .bind(KIND)
+    .bind(CADASTRAL_BACKFILL_KIND)
     .fetch_all(conn)
     .await
 }
@@ -131,7 +136,7 @@ pub async fn claim(conn: &mut PgConnection, job_id: i64) -> Result<Option<Job>> 
         attempts=attempts+1,started_at=now(),finished_at=NULL,error_code=NULL,entries=0,xml_documents=0,nested_archives=0,
         remuneration_events=0,new_event_documents=0,expanded_bytes=0,worker_ms=0,db_ms=0
         WHERE job_id=$1 AND attempts<max_attempts AND (state='running' OR (state='queued' AND available_at<=now()))
-        RETURNING id,job_id,local_id,source_bytes,reserved_bytes,source_hash,attempts,max_attempts,retained_source_id")
+        RETURNING id,job_id,local_id,source_bytes,reserved_bytes,source_hash,attempts,max_attempts,retained_source_id,cadastral_only")
         .bind(job_id).fetch_optional(&mut *tx).await?;
     if let Some(job) = &job {
         sqlx::query("DELETE FROM esocial.archive_import_documents WHERE import_id=$1")
@@ -162,14 +167,15 @@ pub async fn batch(
     progress: Progress,
 ) -> Result<()> {
     let mut tx = conn.begin().await?;
-    let mut query=QueryBuilder::<Postgres>::new("INSERT INTO esocial.archive_import_documents (import_id,ordinal,xml_hash,xml_bytes,metadata,business) ");
+    let mut query=QueryBuilder::<Postgres>::new("INSERT INTO esocial.archive_import_documents (import_id,ordinal,xml_hash,xml_bytes,metadata,business,cadastral) ");
     query.push_values(documents, |mut row, doc| {
         row.push_bind(id)
             .push_bind(doc.ordinal)
             .push_bind(doc.xml_hash)
             .push_bind(doc.xml_bytes)
             .push_bind(doc.metadata.map(Json))
-            .push_bind(doc.business.map(Json));
+            .push_bind(doc.business.map(Json))
+            .push_bind(doc.cadastral.map(Json));
     });
     query.build().execute(&mut *tx).await?;
     persist_progress(&mut tx, id, progress).await?;
@@ -192,17 +198,51 @@ async fn persist_progress(conn: &mut PgConnection, id: Uuid, p: Progress) -> Res
     Ok(())
 }
 
-pub async fn complete(conn: &mut PgConnection, job: &Job, progress: Progress) -> Result<u64> {
+pub async fn complete(
+    conn: &mut PgConnection,
+    job: &Job,
+    progress: Progress,
+) -> anyhow::Result<u64> {
     let mut tx = conn.begin().await?;
-    super::reconcile_store::lock(&mut tx).await?;
+    let inserted = if job.cadastral_only {
+        0
+    } else {
+        super::reconcile_store::lock(&mut tx).await?;
+        publish_payroll(&mut tx, job.id).await?
+    };
+    let cadastral = super::cadastral_store::publish(&mut tx, job.id).await?;
+    persist_progress(&mut tx, job.id, progress).await?;
+    let publication = if job.cadastral_only {
+        None
+    } else {
+        Some(Json(
+            publication_summary(&mut tx, job.id, inserted as i64).await?,
+        ))
+    };
+    sqlx::query(
+        "UPDATE esocial.archive_imports SET state='completed',finished_at=now(),
+          new_event_documents=$2,publication_summary=$3,cadastral_summary=$4 WHERE id=$1",
+    )
+    .bind(job.id)
+    .bind(inserted as i64)
+    .bind(publication)
+    .bind(Json(cadastral))
+    .execute(&mut *tx)
+    .await?;
+    finish_queue(&mut tx, job.job_id).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+async fn publish_payroll(conn: &mut PgConnection, id: Uuid) -> Result<u64> {
     let inserted = sqlx::query(
         "INSERT INTO esocial.imported_event_documents(xml_hash,metadata)
         SELECT DISTINCT ON (xml_hash) xml_hash,metadata FROM esocial.archive_import_documents
         WHERE import_id=$1 AND metadata IS NOT NULL ORDER BY xml_hash
         ON CONFLICT (xml_hash) DO NOTHING",
     )
-    .bind(job.id)
-    .execute(&mut *tx)
+    .bind(id)
+    .execute(&mut *conn)
     .await?
     .rows_affected();
     sqlx::query("UPDATE esocial.imported_event_documents d
@@ -210,21 +250,8 @@ pub async fn complete(conn: &mut PgConnection, job: &Job, progress: Progress) ->
         FROM esocial.archive_import_documents new
         WHERE new.import_id=$1 AND new.xml_hash=d.xml_hash
           AND new.metadata ? 'rubric_evidence' AND NOT d.metadata ? 'rubric_evidence'")
-        .bind(job.id).execute(&mut *tx).await?;
-    super::reconcile_store::publish(&mut tx, job.id).await?;
-    persist_progress(&mut tx, job.id, progress).await?;
-    let publication = publication_summary(&mut tx, job.id, inserted as i64).await?;
-    sqlx::query(
-        "UPDATE esocial.archive_imports SET state='completed',finished_at=now(),
-          new_event_documents=$2,publication_summary=$3 WHERE id=$1",
-    )
-    .bind(job.id)
-    .bind(inserted as i64)
-    .bind(Json(publication))
-    .execute(&mut *tx)
-    .await?;
-    finish_queue(&mut tx, job.job_id).await?;
-    tx.commit().await?;
+        .bind(id).execute(&mut *conn).await?;
+    super::reconcile_store::publish(conn, id).await?;
     Ok(inserted)
 }
 
@@ -302,7 +329,7 @@ pub async fn history(pool: &PgPool) -> Result<Vec<(Json<ImportSummary>, Option<U
         'can_retry',state='failed' AND retained_source_id IS NULL AND job_id IS NOT NULL,
         'reprocess_of',reprocess_of,'batch_id',batch_id,'file_name',file_name,
         'publication',publication_summary - ARRAY['employers','event_types','competences'],
-        'retained',false),
+        'retained',false, 'cadastral_only',cadastral_only,'cadastral',cadastral_summary),
         CASE WHEN state IN ('completed','failed') AND source_hash IS NOT NULL
             THEN coalesce(retained_source_id,id) END
         FROM esocial.archive_imports ORDER BY created_at DESC,id DESC LIMIT 100",
@@ -331,7 +358,7 @@ pub async fn publication(pool: &PgPool, id: Uuid) -> Result<Option<Publication>>
         .await?;
     let Some((saved, new)) = sqlx::query_as::<_, (Option<Json<Publication>>, i64)>(
         "SELECT publication_summary,new_event_documents FROM esocial.archive_imports
-         WHERE id=$1 AND state='completed'",
+         WHERE id=$1 AND state='completed' AND NOT cadastral_only",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -354,20 +381,31 @@ pub async fn recovery_source(pool: &PgPool, id: Uuid) -> Result<Option<(Uuid, i6
         .bind(id).fetch_optional(pool).await
 }
 
-pub async fn reprocess(pool: &PgPool, id: Uuid, parent: Uuid, expected: Uuid) -> Result<bool> {
+pub async fn reprocess(
+    pool: &PgPool,
+    id: Uuid,
+    parent: Uuid,
+    expected: Uuid,
+    cadastral_only: bool,
+) -> Result<bool> {
     let mut tx = pool.begin().await?;
     let inserted = sqlx::query("INSERT INTO esocial.archive_imports
-        (id,source,local_id,reserved_bytes,state,source_bytes,source_hash,reprocess_of,retained_source_id)
-        SELECT $1,source,local_id,0,'queued',source_bytes,source_hash,id,$3
+        (id,source,local_id,reserved_bytes,state,source_bytes,source_hash,reprocess_of,retained_source_id,cadastral_only)
+        SELECT $1,source,local_id,0,'queued',source_bytes,source_hash,id,$3,$4
         FROM esocial.archive_imports WHERE id=$2 AND state IN ('completed','failed')
           AND source_hash IS NOT NULL AND source_bytes IS NOT NULL AND coalesce(retained_source_id,id)=$3
+          AND (NOT cadastral_only OR $4)
         ON CONFLICT DO NOTHING")
-        .bind(id).bind(parent).bind(expected).execute(&mut *tx).await?;
+        .bind(id).bind(parent).bind(expected).bind(cadastral_only).execute(&mut *tx).await?;
     if inserted.rows_affected() == 0 {
         return Ok(false);
     }
     let job: i64 = sqlx::query_scalar("INSERT INTO jobs.queue(kind) VALUES($1) RETURNING id")
-        .bind(KIND)
+        .bind(if cadastral_only {
+            CADASTRAL_BACKFILL_KIND
+        } else {
+            KIND
+        })
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query("UPDATE esocial.archive_imports SET job_id=$2 WHERE id=$1")

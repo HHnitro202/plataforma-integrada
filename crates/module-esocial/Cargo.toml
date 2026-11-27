@@ -5,14 +5,14 @@ edition = "2021"
 publish = false
 [features]
 default = ["processing"]
-processing = ["dep:anyhow", "dep:roxmltree", "dep:sha2", "dep:zip", "dep:tempfile"]
+processing = ["dep:chrono", "dep:anyhow", "dep:roxmltree", "dep:sha2", "dep:zip", "dep:tempfile"]
 registry-xlsx = ["dep:csv", "dep:anyhow", "dep:calamine", "dep:chrono", "dep:roxmltree", "dep:unicode-normalization", "dep:zip"]
 
 [dependencies]
 tempfile = { version = "3", optional = true }
 platform-core = { path = "../platform-core" }
 calamine = { version = "0.38", features = ["dates"], optional = true }
-chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"], optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 anyhow = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }

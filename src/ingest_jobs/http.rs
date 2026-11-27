@@ -57,6 +57,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool, config: Option<Con
         .route("/api/esocial/import-jobs/{id}/retry", post(retry))
         .route("/api/esocial/import-jobs/{id}/reprocess", post(reprocess))
         .route(
+            "/api/esocial/import-jobs/{id}/cadastral-backfill",
+            post(cadastral_backfill),
+        )
+        .route(
             "/api/esocial/import-jobs/{id}/publication",
             get(publication),
         )
@@ -478,8 +482,23 @@ async fn reprocess(
     State(state): State<Arc<StateData>>,
     Path(parent): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
+    recover(&state, &parent, false).await
+}
+
+async fn cadastral_backfill(
+    State(state): State<Arc<StateData>>,
+    Path(parent): Path<String>,
+) -> Result<impl IntoResponse, Problem> {
+    recover(&state, &parent, true).await
+}
+
+async fn recover(
+    state: &StateData,
+    parent: &str,
+    cadastral_only: bool,
+) -> Result<impl IntoResponse, Problem> {
     let config = state.config.as_ref().ok_or_else(Problem::unavailable)?;
-    let parent = Uuid::parse_str(&parent).map_err(|_| Problem::invalid())?;
+    let parent = Uuid::parse_str(parent).map_err(|_| Problem::invalid())?;
     let unavailable = || Problem(StatusCode::CONFLICT, "source_not_retained");
     let (object, size) = db::recovery_source(&state.pool, parent)
         .await?
@@ -495,7 +514,7 @@ async fn reprocess(
         return Err(unavailable());
     }
     let id = Uuid::new_v4();
-    if !db::reprocess(&state.pool, id, parent, object).await? {
+    if !db::reprocess(&state.pool, id, parent, object, cadastral_only).await? {
         return Err(Problem(StatusCode::CONFLICT, "cannot_reprocess"));
     }
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"id":id}))))

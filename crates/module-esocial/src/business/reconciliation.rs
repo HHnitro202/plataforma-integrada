@@ -61,6 +61,31 @@ impl Graph<'_> {
 }
 
 pub fn reconcile(headers: &[Header]) -> Vec<Decision> {
+    reconcile_with(headers, |event, original| match event.kind {
+        Kind::Remuneration => event.scope().is_some() && event.scope() == original.scope(),
+        Kind::Exclusion => {
+            event
+                .cpf
+                .as_ref()
+                .is_none_or(|cpf| original.cpf.as_ref() == Some(cpf))
+                && event
+                    .competence
+                    .as_ref()
+                    .is_none_or(|period| original.competence.as_ref() == Some(period))
+                && event
+                    .assessment
+                    .as_ref()
+                    .is_none_or(|assessment| original.assessment.as_ref() == Some(assessment))
+        }
+    })
+}
+
+// Both event families use the same receipt graph. The caller defines what
+// fields a receipt reference must agree on for that family.
+pub(crate) fn reconcile_with(
+    headers: &[Header],
+    compatible: impl Fn(&Header, &Header) -> bool,
+) -> Vec<Decision> {
     let mut events: Vec<_> = headers.iter().collect();
     events.sort_unstable_by(|left, right| left.xml_hash.cmp(&right.xml_hash));
     let count = events.len();
@@ -179,24 +204,7 @@ pub fn reconcile(headers: &[Header]) -> Vec<Decision> {
         graph.targets[index] = Some(prior);
         graph.connect(index, prior);
         let original = graph.events[prior];
-        let same_declaration = match event.kind {
-            Kind::Remuneration => event.scope().is_some() && event.scope() == original.scope(),
-            Kind::Exclusion => {
-                event
-                    .cpf
-                    .as_ref()
-                    .is_none_or(|cpf| original.cpf.as_ref() == Some(cpf))
-                    && event
-                        .competence
-                        .as_ref()
-                        .is_none_or(|period| original.competence.as_ref() == Some(period))
-                    && event
-                        .assessment
-                        .as_ref()
-                        .is_none_or(|assessment| original.assessment.as_ref() == Some(assessment))
-            }
-        };
-        if original.kind != Kind::Remuneration || !same_declaration || index == prior {
+        if original.kind != Kind::Remuneration || !compatible(event, original) || index == prior {
             graph.fail(index, "incompatible_receipt_scope");
             continue;
         }

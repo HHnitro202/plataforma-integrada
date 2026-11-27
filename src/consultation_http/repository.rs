@@ -164,9 +164,8 @@ async fn reporting_snapshot(
         "SELECT p.cpf,p.name,r.id,r.matricula,r.admission::text,r.termination::text,
              coalesce(s.status,'undefined') AS status
          FROM esocial.employment_relationships r JOIN core.people p ON p.id=r.person_id
-         LEFT JOIN LATERAL (SELECT status FROM esocial.employment_status_history h
-           WHERE h.relationship_id=r.id ORDER BY h.id DESC LIMIT 1) s ON true
-         WHERE r.company_id=$1 AND ($2='' OR strpos(p.cpf,$2)>0)
+         LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id
+         WHERE NOT r.cadastral_inactive AND r.company_id=$1 AND ($2='' OR strpos(p.cpf,$2)>0)
          AND ($3='' OR strpos(lower(p.name),$3)>0) AND ($4='' OR strpos(lower(r.matricula),$4)>0)
          ORDER BY r.id LIMIT 10001",
     )

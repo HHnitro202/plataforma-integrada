@@ -21,7 +21,7 @@ Status: accepted for initial design, not production deployed.
 
 ## Subsequent milestones
 
-**B — Persistent ingestion.** Durable source intake, S-1200 reconciliation and the workflow for linking unresolved remuneration to known relationships are implemented below. Registry enrichment from other event types remains subsequent work.
+**B — Persistent ingestion.** Durable source intake, S-1200 reconciliation and the workflow for linking unresolved remuneration to known relationships are implemented below. Cadastral registry enrichment is implemented in Decision 009.
 
 **C — Rubric classification.** Version mappings by employer, rubric table, code and applicable period. Preserve S-1010 and receipt-provided evidence and support manual classification. Value and hours inclusion remain independent.
 
@@ -83,3 +83,11 @@ The pure Rust reducer produces decimal totals, averages and coverage indicators 
 Consultation includes all current statuses by default. The optional status filter uses present registry status and can remove valid historical remuneration. Admission and termination dates establish expected coverage for each known relationship. Months outside those dates do not make the averages provisional. Missing expected remuneration, unknown coverage, pending events, unclassified rubrics and missing required quantities remain visible. The chosen calendar divisor stays fixed.
 
 For each competence with confirmed rules, the overtime report separates other eSocial payroll natures from rubrics requiring a decision. Explicit inclusions and exclusions come from the profile and any applicable overrides. An unmapped or ambiguous nature, potentially relevant item, or conflicting evidence remains available for review by rubric and competence. The underlying remuneration and receipt metadata stay available.
+
+## Decision 009 — Cadastral registry projection
+
+S-2200, S-2205, S-2206, S-2299 and their applicable S-3000 events are parsed into allowlisted evidence. The receipt graph reconciles them within employer, environment and cadastral event scope. Evidence and decisions keep XML fingerprints and the first import identifier. Only effective production evidence for registered employers can create employment relationships. An accepted S-2205 missing its original can supply a provisional name when no effective source supplies one. It remains pending in the review queue.
+
+The job publishes cadastral evidence and registry changes in the existing import transaction. The same registry advisory lock coordinates manual and XLSX confirmations. CPF identifies the shared person, and employer plus matrícula identifies each conventional relationship. Source pointers distinguish fields owned by the projection from registry data and manual confirmations. Dates and current status use effective evidence. Contract observations remain historical, and superseded or excluded evidence is filtered from the current observation. An automatically created relationship that loses its admission becomes inactive for payroll matching, with its history retained.
+
+The explicit cadastral backfill reads retained bytes through the existing queue. It has a distinct job kind so older workers cannot claim it. It skips payroll normalization and publication. Consultation and XLSX exports resolve current registry data through the same snapshot as before. The recovery does not rewrite remuneration events, normalized items or their reconciliation decisions.

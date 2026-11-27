@@ -1,5 +1,6 @@
 //! Source-independent S-1200 normalization and receipt reconciliation.
 mod reconciliation;
+pub(crate) use reconciliation::reconcile_with;
 pub use reconciliation::{reconcile, Decision};
 
 use crate::{

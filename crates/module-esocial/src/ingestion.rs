@@ -34,6 +34,7 @@ pub struct SourceDocument {
     pub xml_bytes: i32,
     pub metadata: Option<EventMetadata>,
     pub business: Option<BusinessDocument>,
+    pub cadastral: Option<crate::cadastral::Evidence>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +73,16 @@ pub fn index<R: Read + Seek>(
     source: R,
     raw_limit: u64,
     scratch: &Path,
+    record: impl FnMut(SourceDocument, Progress) -> Result<()>,
+) -> Result<Progress> {
+    index_source(source, raw_limit, scratch, false, record)
+}
+
+pub fn index_source<R: Read + Seek>(
+    source: R,
+    raw_limit: u64,
+    scratch: &Path,
+    cadastral_only: bool,
     mut record: impl FnMut(SourceDocument, Progress) -> Result<()>,
 ) -> Result<Progress> {
     let mut remuneration = 0;
@@ -97,21 +108,33 @@ pub fn index<R: Read + Seek>(
         let metadata = metadata(xml.root_element());
         if let Some(event) = &metadata {
             recognized += 1;
-            if event.event_type == "evtRemun" {
+            if !cadastral_only && event.event_type == "evtRemun" {
                 remuneration += 1;
             }
         }
         let xml_hash = format!("{:x}", Sha256::digest(bytes));
-        let business = metadata
+        let cadastral = metadata
             .as_ref()
-            .and_then(|metadata| business::parse(xml.root_element(), metadata, &xml_hash));
+            .and_then(|metadata| crate::cadastral::parse(xml.root_element(), metadata, &xml_hash));
+        if cadastral_only && cadastral.is_none() {
+            return Ok(());
+        }
+        let business = if cadastral_only {
+            None
+        } else {
+            metadata
+                .as_ref()
+                .and_then(|metadata| business::parse(xml.root_element(), metadata, &xml_hash))
+        };
         record(
             SourceDocument {
                 ordinal: inventory.xml_files as i64,
                 xml_hash,
                 xml_bytes: bytes.len() as i32,
-                metadata,
+                // The ordinary source index only exposes fully published imports.
+                metadata: metadata.filter(|_| !cadastral_only),
                 business,
+                cadastral,
             },
             progress(inventory, remuneration),
         )

@@ -633,6 +633,11 @@ fn outcome(job: &ImportSummary) -> &'static str {
         "running" => "Processando",
         "failed" if job.error_code.as_deref() == Some("batch_cancelled") => "Cancelado",
         "failed" => "Falhou · sem publicação",
+        "completed" if job.cadastral_only => match job.cadastral.as_ref() {
+            Some(summary) if summary.pending > 0 => "Cadastro recuperado com pendências",
+            Some(summary) if summary.found > 0 => "Recuperação cadastral concluída",
+            _ => "Nenhum evento cadastral encontrado",
+        },
         "completed" => match job.publication.as_ref() {
             None => "Conclusão anterior · verificar resultado",
             Some(p) if p.consultable_items > 0 && (p.pending + p.rejected + p.unrecognized) > 0 => {
@@ -658,11 +663,14 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
     let report = RwSignal::new(None::<Publication>);
     let state = outcome(&job);
     let recover_id = job.id.clone();
+    let cadastral_id = job.id.clone();
     let retry_id = job.id.clone();
     let details_id = job.id.clone();
     let completed = job.state == "completed";
     let finished = completed || job.state == "failed";
-    let source = if job.reprocess_of.is_some() {
+    let source = if job.cadastral_only {
+        "Recuperação cadastral"
+    } else if job.reprocess_of.is_some() {
         "Reprocessamento"
     } else if job.source == "local" {
         "Pasta do servidor"
@@ -676,6 +684,14 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
         .and_then(|bytes| u64::try_from(bytes).ok())
         .map(|bytes| format_size(Some(bytes)));
     let status = match &job.publication {
+        _ if completed
+            && job
+                .cadastral
+                .as_ref()
+                .is_some_and(|summary| summary.pending > 0) =>
+        {
+            "warning".into()
+        }
         Some(result) if result.pending > 0 || result.rejected > 0 || result.unrecognized > 0 => {
             "warning".to_owned()
         }
@@ -696,7 +712,15 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
             <td class="ingest-outcome">
                 {job.error_code.as_deref().map(error_label)}
                 {job.next_attempt.as_deref().map(|time|view!{<small class="payroll-partial">{format!("Nova tentativa a partir de {}",display_time(time))}</small>})}
-                {completed.then(|| view! {
+                {job.cadastral.as_ref().filter(|summary|job.cadastral_only || summary.found>0)
+                    .map(|summary|view!{<p class="payroll-help">
+                        {format!("Cadastro eSocial · {} eventos encontrados · {} novos · {} efetivos · {} a revisar",
+                            summary.found,summary.new,summary.effective,summary.pending)}
+                    </p>})}
+                {job.cadastral.as_ref().is_some_and(|summary| summary.pending > 0).then(|| view! {
+                    <a href="/esocial/pendencias">"Revisar pendências cadastrais"</a>
+                })}
+                {(completed && !job.cadastral_only).then(|| view! {
                     <details on:toggle=move |_| {
                         browser_only! {
                             if report.with_untracked(Option::is_none) {
@@ -716,10 +740,15 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
                         {move || report.get().map(|publication|view!{<PublicationDetails publication new legacy=job.publication.is_none()/>})}
                     </details>
                 })}
-                {job.retained.then(|| view! {
+                {(job.retained && !job.cadastral_only).then(|| view! {
                     <button type="button" class="registry-secondary" on:click=move |_| {
                         browser_only! { run_action(&recover_id,"reprocess",message); }
                     }>"Reprocessar importação"</button>
+                })}
+                {(job.retained && !job.cadastral_only).then(||view!{
+                    <button type="button" class="registry-secondary" on:click=move |_| {
+                        browser_only! { run_action(&cadastral_id,"cadastral-backfill",message); }
+                    }>"Recuperar cadastro do eSocial"</button>
                 })}
                 {(job.can_retry && !job.retained && job.source_bytes.is_none()).then(||view!{
                     <button type="button" class="registry-secondary" on:click=move |_| {
@@ -824,6 +853,7 @@ fn error_label(code: &str) -> &'static str {
             "Não foi possível acessar os dados. Tente novamente ou avise o suporte."
         }
         "cannot_retry" => "Este processamento não pode ser reenfileirado.",
+        "cadastral_reconciliation_limit" => "O conjunto cadastral excede o limite de reconciliação.",
         "cannot_reprocess" => "Já existe um reprocessamento em andamento para esta origem.",
         "publication_unavailable" => "O resultado estará disponível após a conclusão.",
         "batch_unavailable" => "O lote não está mais disponível para alterações.",

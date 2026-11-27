@@ -1,4 +1,5 @@
 mod batches;
+mod cadastral_store;
 mod http;
 mod multipart;
 mod reconcile_store;
