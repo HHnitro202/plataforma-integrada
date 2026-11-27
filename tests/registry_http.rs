@@ -17,7 +17,11 @@ use sqlx::{
 use std::{path::PathBuf, str::FromStr};
 use tower::ServiceExt;
 
-const XLSX: &[u8] = include_bytes!("../fixtures/synthetic/worker-registry.xlsx");
+#[path = "support/worker_registry.rs"]
+mod synthetic;
+
+use synthetic::{workbook, SHEET};
+
 const ROOT: &str = "/api/registry";
 const PREVIEWS: &str = "/api/registry/previews";
 
@@ -83,7 +87,7 @@ async fn upload(router: &Router, cookie: Option<&str>) -> (PendingReview, String
         PREVIEWS,
         cookie,
         "multipart/form-data; boundary=registry-test",
-        form("file", XLSX),
+        form("file", &workbook(SHEET)),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{value}");
@@ -174,8 +178,9 @@ async fn registry_lifecycle_and_transaction_rollback() {
     let directory = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("outside.xlsx");
-    std::fs::write(&target, XLSX).unwrap();
-    std::fs::write(directory.path().join("fictional.xlsx"), XLSX).unwrap();
+    let sample = workbook(SHEET);
+    std::fs::write(&target, &sample).unwrap();
+    std::fs::write(directory.path().join("fictional.xlsx"), &sample).unwrap();
     std::os::unix::fs::symlink(target, directory.path().join("symlink.xlsx")).unwrap();
     let router: Router =
         platform_web::registry_http::routes(pool.clone(), Some(PathBuf::from(directory.path())));
@@ -680,35 +685,18 @@ async fn preview_workbook(router: &Router, cookie: &str, workbook: &[u8]) -> Pen
 }
 
 fn unidentified_workbook(cpf: &str) -> Vec<u8> {
-    use std::io::{Cursor, Read, Write};
-    let mut original = zip::ZipArchive::new(Cursor::new(XLSX)).unwrap();
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..original.len() {
-        let mut item = original.by_index(index).unwrap();
-        output
-            .start_file(item.name(), zip::write::SimpleFileOptions::default())
-            .unwrap();
-        let mut bytes = Vec::new();
-        item.read_to_end(&mut bytes).unwrap();
-        if item.name() == "xl/worksheets/sheet1.xml" {
-            let xml = String::from_utf8(bytes)
-                .unwrap()
-                .replace("01234567890", cpf);
-            let xml = xml.replace(r#"<c r="C3" t="inlineStr"><is><t>001</t></is></c>"#, "");
-            let (_, original_row) = xml.split_once(r#"<row r="3">"#).unwrap();
-            let (original_row, _) = original_row.split_once("</row>").unwrap();
-            let mut next = original_row.to_owned();
-            for column in 'A'..='K' {
-                next = next.replace(&format!("r=\"{column}3\""), &format!("r=\"{column}4\""));
-            }
-            next = next.replace("01-02-2026", "01-03-2026");
-            let edited = xml.replace(
-                "</sheetData>",
-                &format!("<row r=\"4\">{next}</row></sheetData>"),
-            );
-            bytes = edited.into_bytes();
-        }
-        output.write_all(&bytes).unwrap();
+    let xml = SHEET
+        .replace("01234567890", cpf)
+        .replace(r#"<c r="C3" t="inlineStr"><is><t>001</t></is></c>"#, "");
+    let (_, original_row) = xml.split_once(r#"<row r="3">"#).unwrap();
+    let (original_row, _) = original_row.split_once("</row>").unwrap();
+    let mut next = original_row.to_owned();
+    for column in 'A'..='K' {
+        next = next.replace(&format!("r=\"{column}3\""), &format!("r=\"{column}4\""));
     }
-    output.finish().unwrap().into_inner()
+    next = next.replace("01-02-2026", "01-03-2026");
+    workbook(&xml.replace(
+        "</sheetData>",
+        &format!("<row r=\"4\">{next}</row></sheetData>"),
+    ))
 }

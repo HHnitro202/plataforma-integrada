@@ -17,6 +17,10 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[allow(dead_code)]
+#[path = "support/remuneration.rs"]
+mod synthetic;
+
 async fn pool(key: &str) -> PgPool {
     let options = PgConnectOptions::from_str(&std::env::var(key).unwrap()).unwrap();
     assert!(options
@@ -99,7 +103,7 @@ async fn stages_a_whole_batch_and_resolves_only_the_selected_declaration() {
     let app: Router = ingest_jobs::routes(runtime.clone(), Some(config.clone()))
         .merge(pending_http::routes(runtime.clone()))
         .merge(consultation_http::routes(runtime.clone()));
-    let payroll = include_str!("../fixtures/synthetic/monthly-remuneration.xml")
+    let payroll = synthetic::REMUNERATION
         .replace("<pay:ideEvento>", "<pay:ideEvento><pay:tpAmb>1</pay:tpAmb>")
         .replace(
             "<pay:idePeriodo>",

@@ -15,10 +15,17 @@ pub(super) struct Storage {
 
 impl Storage {
     pub fn open(path: PathBuf, site_root: Option<&str>) -> Result<Self> {
+        Self::open_with_fixtures(path, site_root, std::path::absolute("fixtures")?)
+    }
+
+    fn open_with_fixtures(
+        path: PathBuf,
+        site_root: Option<&str>,
+        fixtures: PathBuf,
+    ) -> Result<Self> {
         let absolute = std::path::absolute(&path)?;
         let public = std::path::absolute("public")?;
         let sites = std::path::absolute(site_root.unwrap_or("target/site"))?;
-        let fixtures = std::path::absolute("fixtures")?;
         ensure!(
             !absolute.starts_with(&public) && !absolute.starts_with(&sites),
             "Managed storage must be outside served directories"
@@ -186,10 +193,11 @@ mod tests {
         assert!(Storage::open(path.clone(), None).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(Storage::open(PathBuf::from("fixtures/private"), None).is_err());
+        let fixtures = temp.path().join("fixtures");
+        std::fs::create_dir(&fixtures).unwrap();
         let redirected = temp.path().join("redirected");
-        std::os::unix::fs::symlink(std::fs::canonicalize("fixtures").unwrap(), &redirected)
-            .unwrap();
-        assert!(Storage::open(redirected.join("managed"), None).is_err());
+        std::os::unix::fs::symlink(&fixtures, &redirected).unwrap();
+        assert!(Storage::open_with_fixtures(redirected.join("managed"), None, fixtures).is_err());
         assert!(!redirected.join("managed").exists());
     }
 }

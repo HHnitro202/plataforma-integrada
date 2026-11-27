@@ -1,30 +1,13 @@
 use super::*;
-use std::io::Write;
-
-const SAMPLE: &[u8] = include_bytes!("../../../../fixtures/synthetic/worker-registry.xlsx");
+use crate::synthetic_registry::{workbook, SHEET};
 
 fn change_sheet(change: impl FnOnce(String) -> String) -> Vec<u8> {
-    let mut input = zip::ZipArchive::new(Cursor::new(SAMPLE)).unwrap();
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let mut change = Some(change);
-    for index in 0..input.len() {
-        let mut item = input.by_index(index).unwrap();
-        let mut value = String::new();
-        item.read_to_string(&mut value).unwrap();
-        if item.name() == "xl/worksheets/sheet1.xml" {
-            value = change.take().unwrap()(value);
-        }
-        output
-            .start_file(item.name(), zip::write::SimpleFileOptions::default())
-            .unwrap();
-        output.write_all(value.as_bytes()).unwrap();
-    }
-    output.finish().unwrap().into_inner()
+    workbook(&change(SHEET.to_owned()))
 }
 
 #[test]
 fn maps_normalized_headers_independent_of_order_or_sheet_name() {
-    let rows = parse(SAMPLE).unwrap();
+    let rows = parse(&workbook(SHEET)).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].row, 3);
     assert!(rows[0].issues.is_empty());

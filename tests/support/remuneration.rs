@@ -1,4 +1,6 @@
-<?xml version="1.0" encoding="UTF-8"?>
+//! Fictional inputs shared by the eSocial unit and HTTP tests.
+
+pub const REMUNERATION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <eSocial xmlns="urn:synthetic:download">
   <retornoProcessamentoDownload>
     <evento>
@@ -79,3 +81,44 @@
     </recibo>
   </retornoProcessamentoDownload>
 </eSocial>
+"#;
+
+pub const EXCLUSION: &str = r#"<eSocial xmlns="urn:synthetic:download">
+  <retornoProcessamentoDownload>
+    <evento>
+      <eSocial xmlns="urn:synthetic:exclusion">
+        <evtExclusao Id="SYNTH-EXCLUSION-1">
+          <ideEvento><tpAmb>2</tpAmb></ideEvento>
+          <ideEmpregador><tpInsc>1</tpInsc><nrInsc>00000000</nrInsc></ideEmpregador>
+          <infoExclusao>
+            <tpEvento>S-1200</tpEvento>
+            <nrRecEvt>SYNTH-R-1</nrRecEvt>
+            <ideTrabalhador><cpfTrab>00000000000</cpfTrab></ideTrabalhador>
+            <ideFolhaPagto><indApuracao>1</indApuracao><perApur>2026-01</perApur></ideFolhaPagto>
+          </infoExclusao>
+        </evtExclusao>
+      </eSocial>
+    </evento>
+    <recibo>
+      <eSocial xmlns="urn:synthetic:receipts">
+        <retornoEvento Id="SYNTH-EXCLUSION-1">
+          <processamento><cdResposta>201</cdResposta></processamento>
+          <recibo><nrRecibo>SYNTH-EX-R-1</nrRecibo></recibo>
+        </retornoEvento>
+      </eSocial>
+    </recibo>
+  </retornoProcessamentoDownload>
+</eSocial>
+"#;
+
+pub fn remuneration_zip() -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("monthly-remuneration.xml", SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(REMUNERATION.as_bytes()).unwrap();
+    archive.finish().unwrap().into_inner()
+}

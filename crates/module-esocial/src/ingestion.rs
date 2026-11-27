@@ -379,8 +379,9 @@ mod tests {
     use std::io::{Cursor, Write};
     use zip::{write::SimpleFileOptions, ZipWriter};
 
-    const XML: &[u8] = include_bytes!("../../../fixtures/synthetic/monthly-remuneration.xml");
-    const ZIP: &[u8] = include_bytes!("../../../fixtures/synthetic/monthly-remuneration.zip");
+    use crate::synthetic_remuneration::{remuneration_zip, REMUNERATION};
+
+    const XML: &[u8] = REMUNERATION.as_bytes();
 
     fn archive(name: &str, contents: &[u8]) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -394,7 +395,7 @@ mod tests {
     #[test]
     fn nested_index_matches_standalone_document_and_preserves_scope() {
         let directory = tempfile::tempdir().unwrap();
-        let nested = archive("nested.ZIP", ZIP);
+        let nested = archive("nested.ZIP", &remuneration_zip());
         let mut hashes = Vec::new();
         for (source, inner) in [(XML, 0), (nested.as_slice(), 1)] {
             let progress = index(

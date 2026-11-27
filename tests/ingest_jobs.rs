@@ -15,9 +15,12 @@ use std::str::FromStr;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const ZIP: &[u8] = include_bytes!("../fixtures/synthetic/monthly-remuneration.zip");
-const XML: &[u8] = include_bytes!("../fixtures/synthetic/monthly-remuneration.xml");
-const EXCLUSION: &str = include_str!("../fixtures/synthetic/remuneration-exclusion.xml");
+#[path = "support/remuneration.rs"]
+mod synthetic;
+
+use synthetic::EXCLUSION;
+
+const XML: &[u8] = synthetic::REMUNERATION.as_bytes();
 
 async fn upload(router: &Router, bytes: &[u8]) -> (StatusCode, Value) {
     let mut content =
@@ -88,7 +91,7 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
     let config = Config::from_env(None).unwrap();
     let app: Router = ingest_jobs::routes(pool.clone(), Some(config.clone()));
 
-    let first = enqueue(&app, ZIP).await;
+    let first = enqueue(&app, &synthetic::remuneration_zip()).await;
     assert_eq!(state(&pool, first).await, ("queued".into(), 0, 0, 0));
     assert_eq!(published(&pool, first).await, 0);
     ingest_jobs::run(pool.clone(), config.clone(), true)

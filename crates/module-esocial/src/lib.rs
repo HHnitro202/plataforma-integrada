@@ -23,3 +23,11 @@ pub mod rubrics;
 
 #[cfg(feature = "processing")]
 pub mod business;
+
+#[cfg(all(test, feature = "processing"))]
+#[path = "../../../tests/support/remuneration.rs"]
+mod synthetic_remuneration;
+
+#[cfg(all(test, feature = "registry-xlsx"))]
+#[path = "../../../tests/support/worker_registry.rs"]
+mod synthetic_registry;

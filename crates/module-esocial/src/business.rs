@@ -475,11 +475,12 @@ fn number(node: Node<'_, '_>, field: &'static str) -> Result<Option<Decimal>> {
 #[cfg(test)]
 mod tests {
     use crate::ingestion;
+    use crate::synthetic_remuneration::REMUNERATION;
     use std::io::Cursor;
 
     #[test]
     fn missing_and_malformed_matriculas_are_distinguished() {
-        let fixture = include_str!("../../../fixtures/synthetic/monthly-remuneration.xml")
+        let fixture = REMUNERATION
             .replace("<pay:ideEvento>", "<pay:ideEvento><pay:tpAmb>1</pay:tpAmb>")
             .replace(
                 "<pay:idePeriodo>",
@@ -523,7 +524,7 @@ mod tests {
 
     #[test]
     fn normalizes_distinct_relationships_and_keeps_unregistered_items() {
-        let xml = include_str!("../../../fixtures/synthetic/monthly-remuneration.xml")
+        let xml = REMUNERATION
             .replacen(
                 "<pay:ideEvento>",
                 "<pay:ideEvento><pay:tpAmb>1</pay:tpAmb>",
@@ -562,7 +563,7 @@ mod tests {
     }
     #[test]
     fn formatted_xml_matches_canonical_registry_identifiers() {
-        let base = include_str!("../../../fixtures/synthetic/monthly-remuneration.xml")
+        let base = REMUNERATION
             .replacen("<pay:ideEvento>", "<pay:ideEvento><pay:tpAmb>1</pay:tpAmb>", 1)
             .replace("<pay:idePeriodo>", "<pay:idePeriodo><pay:perRef>2025-12</pay:perRef>")
             .replace("<pay:ideEstabLot>", "<pay:ideEstabLot><pay:tpInsc>1</pay:tpInsc><pay:nrInsc>00A1B2C3D4E598</pay:nrInsc>")

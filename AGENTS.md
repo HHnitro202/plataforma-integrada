@@ -2,7 +2,7 @@
 
 The company and person registry comes first. Employment relationships and their dated observations belong to Departamento Pessoal. Company registration identifiers and establishments belong to the shared registry. Keep employer CNPJ roots distinct from full establishment CNPJs.
 
-The official eSocial Relação de Trabalhadores XLSX is a registry input. Monthly XML and ZIP sources provide remuneration events. The reference overtime XLSX specifies report output and is never a production input. Use fictional data in tests and keep private fixtures ignored and local.
+The official eSocial Relação de Trabalhadores XLSX is a registry input. Monthly XML and ZIP sources provide remuneration events. The reference overtime XLSX specifies report output and is never a production input. Keep the entire `fixtures/` directory ignored and local. Automated tests generate fictional XML, ZIP and XLSX inputs from test source.
 
 Use the existing Leptos and Axum application, additive SQLx migrations, and PostgreSQL. Preserve loopback-only access until company-scoped authorization exists. The database owner runs migrations. Keep SQLx and spreadsheet parsing on the server and keep arithmetic independent of transport and persistence.
 

@@ -1,12 +1,8 @@
 use super::*;
-use std::{
-    io::{Cursor, Write},
-    path::PathBuf,
-};
+use crate::synthetic_remuneration::{remuneration_zip, EXCLUSION, REMUNERATION};
+use std::io::{Cursor, Write};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
-const REMUNERATION: &str = include_str!("../../../../fixtures/synthetic/monthly-remuneration.xml");
-const EXCLUSION: &str = include_str!("../../../../fixtures/synthetic/remuneration-exclusion.xml");
 const COMPETENCE: &str = "2026-01";
 const MATRICULA: &str = "9001";
 
@@ -87,10 +83,10 @@ fn rubric<'a>(preview: &'a PayrollPreview, code: &str) -> &'a RubricBreakdown {
 
 #[test]
 fn scoped_wrapper_aggregates_items_and_matches_receipt_natures_by_table() {
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/synthetic/monthly-remuneration.zip");
+    let mut fixture = tempfile::NamedTempFile::new().unwrap();
+    fixture.write_all(&remuneration_zip()).unwrap();
     let preview = preview(
-        &fixture,
+        fixture.path(),
         COMPETENCE,
         MATRICULA,
         REFERENCE_PROFILE,

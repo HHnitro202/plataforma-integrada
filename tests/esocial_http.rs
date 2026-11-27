@@ -16,8 +16,11 @@ use serde_json::{json, Value};
 use std::{path::Path, process::Command};
 use tower::ServiceExt;
 
-const XML: &[u8] = include_bytes!("../fixtures/synthetic/monthly-remuneration.xml");
-const ZIP: &[u8] = include_bytes!("../fixtures/synthetic/monthly-remuneration.zip");
+#[allow(dead_code)]
+#[path = "support/remuneration.rs"]
+mod synthetic;
+
+const XML: &[u8] = synthetic::REMUNERATION.as_bytes();
 const PREVIEW: &str = "/api/esocial/preview";
 const FILES: &str = "/api/esocial/files";
 const REQUEST_HEADER: &str = "x-esocial-request";
@@ -109,8 +112,9 @@ async fn accepts_zip_and_xml_with_identical_cli_upload_and_local_results_without
     let directory = tempfile::tempdir().unwrap();
     let xml = directory.path().join("monthly.XML");
     let zip = directory.path().join("monthly.zip");
+    let archive = synthetic::remuneration_zip();
     std::fs::write(&xml, XML).unwrap();
-    std::fs::write(&zip, ZIP).unwrap();
+    std::fs::write(&zip, &archive).unwrap();
     let router = api(Some(directory.path()), 32_768);
     let (status, files) = response(&router, get(FILES)).await;
     assert_eq!(status, StatusCode::OK);
@@ -126,7 +130,7 @@ async fn accepts_zip_and_xml_with_identical_cli_upload_and_local_results_without
     assert!(serde_json::from_value::<PayrollPreview>(expected.clone()).is_ok());
     assert!(!expected.to_string().contains("00000000000"));
 
-    for (label, bytes) in [("monthly.XML", XML), ("monthly.zip", ZIP)] {
+    for (label, bytes) in [("monthly.XML", XML), ("monthly.zip", archive.as_slice())] {
         // Actual contents determine the format even with a misleading upload filename.
         let (status, upload) = response(
             &router,
@@ -148,7 +152,7 @@ async fn accepts_zip_and_xml_with_identical_cli_upload_and_local_results_without
         assert_eq!(local, expected);
     }
     assert_eq!(std::fs::read(xml).unwrap(), XML);
-    assert_eq!(std::fs::read(zip).unwrap(), ZIP);
+    assert_eq!(std::fs::read(zip).unwrap(), archive);
 }
 
 #[tokio::test]
