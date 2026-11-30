@@ -383,17 +383,13 @@ Historical consultation starts with all current employment statuses. Use **Filtr
 
 Use **Exportar XLSX** on a result to download all workers matching its applied filters. The export reads a fresh, read-only database snapshot and records the interval, coverage, exact submitted filters, and generation time in **Leia-me**. Original values and quantities remain numeric, identifier cells remain text, and **Rubricas** controls the worksheet formulas. **Percentual** uses the accumulated monetary value. A worker worksheet's **Cobertura** column identifies zero-filled rows and missing source data. The export runs on the server and builds the attachment in memory. Keep downloaded files under the ignored `fixtures/` directory when using them for local comparisons.
 
-To compare the published consultation with the private workbook, run the local, read-only check with the runtime database account.
+Run the normal verification of a checkout, including the synthetic workbook validator and its mutation tests, with fictional data and no database:
 
 ```bash
-ESOCIAL_REFERENCE_XLSX=fixtures/private/referencia.xlsx \
-ESOCIAL_REFERENCE_COMPANY_ID=YOUR_COMPANY_ID \
-cargo test --locked -p platform-web --features ssr --lib compare_private_reference_workbook -- --ignored --nocapture
+scripts/verify.sh
 ```
 
-The check recognizes the reference headers **Competência**, **Cód. rubrica**, **Horas**, **Valor (R$)**, **Valor considerado (R$)** and **Horas consideradas**, including common aliases. Save the workbook with calculated cells before running the check. A worker sheet can identify its CPF in a column or a labeled cell. If the workbook omits CPFs, set `ESOCIAL_REFERENCE_SHEET_MAP` to a local tab-separated file containing the one-based workbook sheet number and CPF on each line. Keep that mapping under the ignored `fixtures/` directory.
-
-The default comparison uses the reference profile. Set `ESOCIAL_REFERENCE_MODE=company` to use the persistent company rules. The optional `ESOCIAL_REFERENCE_CATALOG_ID` and `ESOCIAL_REFERENCE_PROFILE_ID` mirror the explicit consultation filters. Set `ESOCIAL_EXPORTED_XLSX` to a downloaded workbook to compare both files directly without a database connection. Use equivalent intervals, rates, filters and CPF grouping for a reference comparison. `ESOCIAL_REFERENCE_RATE` optionally overrides the fraction of 0.045 in database mode. Differences include worksheet and row locations, expected and actual numbers, and the difference. Formula and numeric issues are separated from coverage and layout notes. The checker reports unrecognized worker worksheets explicitly and identifies consolidated layouts it cannot compare.
+See [Validating overtime workbooks](docs/esocial-reference-audit.md) for the acceptance specification, stored results and recalculation, mutation controls, accepted representation differences, and the explicitly invoked private regression. The expected interval and settings are always supplied independently of the workbook.
 
 For SQL integration checks, point `CONSULTATION_TEST_URL` and `CONSULTATION_TEST_OWNER` at an empty disposable PostgreSQL database named with the `consultation_test` prefix and apply the migrations as its owner.
 
