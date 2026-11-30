@@ -50,6 +50,7 @@ fn metric(kind: Kind, cell: &Data) -> Option<String> {
     let field = match kind {
         Kind::Totals | Kind::ByRubric => match label.as_str() {
             "valor total"
+            | "total periodo"
             | "total geral"
             | "total"
             | "total considerado"
@@ -65,16 +66,19 @@ fn metric(kind: Kind, cell: &Data) -> Option<String> {
             _ => return None,
         },
         Kind::Percentage => match label.as_str() {
-            "base" | "valor base" | "valor total" | "total considerado" | "valor considerado" => {
-                "percentage base"
-            }
+            "base" | "valor base" | "valor total" | "total periodo" | "total considerado"
+            | "valor considerado" => "percentage base",
             "percentual" | "aliquota" => "rate",
-            "adicional" | "valor adicional" | "acrescimo" | "valor acrescimo" => {
-                "additional amount"
-            }
-            "total com adicional" | "valor final" | "total final" | "total" => {
-                "total with additional"
-            }
+            "adicional"
+            | "valor adicional"
+            | "valor do percentual"
+            | "acrescimo"
+            | "valor acrescimo" => "additional amount",
+            "total com adicional"
+            | "total + percentual"
+            | "valor final"
+            | "total final"
+            | "total" => "total with additional",
             _ => return None,
         },
     };
@@ -168,9 +172,17 @@ pub(super) fn read(
             && subheaders
                 .get(person_col)
                 .is_none_or(|cell| header(cell).is_empty());
+        let group_band = heading.checked_sub(1).and_then(|row| range.rows().nth(row));
         let mut previous = None;
+        let mut group = None;
         let mut defaulted = false;
         for (column, cell) in band.iter().enumerate() {
+            if let Some(metric) = group_band
+                .and_then(|row| row.get(column))
+                .and_then(wide_metric)
+            {
+                group = Some(metric);
+            }
             let next = wide_code(cell, &codes);
             if next.is_some() {
                 previous = next.clone();
@@ -180,12 +192,21 @@ pub(super) fn read(
             } else {
                 None
             };
-            let id = next.clone().or_else(|| secondary.and(previous.clone()));
+            // Carry a rubric into an adjacent metric column only when this
+            // column has no header of its own. Period totals have their own key.
+            let id = next.or_else(|| {
+                matches!(cell, Data::Empty)
+                    .then(|| secondary.and(previous.clone()))
+                    .flatten()
+            });
             if let Some(id) = id {
-                let metric = secondary.or_else(|| wide_metric(cell)).unwrap_or_else(|| {
-                    defaulted = true;
-                    "considered value"
-                });
+                let metric = group
+                    .or(secondary)
+                    .or_else(|| wide_metric(cell))
+                    .unwrap_or_else(|| {
+                        defaulted = true;
+                        "considered value"
+                    });
                 fields.retain(|(col, _)| *col != column);
                 fields.push((column, metric.into()));
                 wide_fields.insert(column, id);
@@ -291,7 +312,12 @@ pub(super) fn read(
     Ok(())
 }
 
-pub(super) fn compare(expected: &Summaries, actual: &Summaries, result: &mut Comparison) {
+pub(super) fn compare(
+    expected: &Summaries,
+    actual: &Summaries,
+    workers: &BTreeMap<String, WorkerSheet>,
+    result: &mut Comparison,
+) {
     result.representation.extend(expected.notes.iter().cloned());
     result.representation.extend(actual.notes.iter().cloned());
     for kind in [Kind::Totals, Kind::ByRubric, Kind::Percentage] {
@@ -309,6 +335,23 @@ pub(super) fn compare(expected: &Summaries, actual: &Summaries, result: &mut Com
         }
     }
     result.differences.extend(actual.formulas.iter().cloned());
+    for kind in [Kind::Totals, Kind::ByRubric, Kind::Percentage] {
+        let counts = |book: &Summaries| book.values.keys().filter(|key| key.0 == kind).count();
+        result.representation.push(format!(
+            "{} · {} original numeric cells checked · {} metrics available in export",
+            kind.label(),
+            counts(expected),
+            counts(actual)
+        ));
+    }
+    let mut rubric_totals = BTreeMap::<_, Decimal>::new();
+    for ((kind, subject, code, metric), (_, _, amount)) in &actual.values {
+        if *kind == Kind::ByRubric && !code.is_empty() {
+            if let Subject::Worker(_) = subject {
+                *rubric_totals.entry((subject, metric)).or_default() += amount;
+            }
+        }
+    }
     for (key, (sheet, row, expected)) in &expected.values {
         let location = format!("Original {} sheet {sheet}, row {row}", key.0.label());
         let record = actual.values.get(key);
@@ -316,12 +359,26 @@ pub(super) fn compare(expected: &Summaries, actual: &Summaries, result: &mut Com
             || location.clone(),
             |(sheet, row, _)| format!("{location} · exported sheet {sheet}, row {row}"),
         );
-        result.metric(
-            &location,
-            &key.3,
-            *expected,
-            record.map(|(_, _, value)| *value),
-        );
+        let mut value = record.map(|(_, _, value)| *value);
+        if value.is_none() {
+            if key.0 == Kind::ByRubric && key.2.is_empty() {
+                // The original has a wide per-worker total. The export uses
+                // one line per worker and rubric, so sum its corresponding cells.
+                value = rubric_totals.get(&(&key.1, &key.3)).copied();
+            } else if key.0 == Kind::Totals
+                && module_esocial::business::is_month(&key.3)
+                && expected.is_zero()
+                && matches!(&key.1, Subject::Worker(cpf)
+                    if workers.get(cpf).is_some_and(|worker|worker.missing_month(&key.3)))
+            {
+                result.representation.push(format!(
+                    "{location} · {} · reference zero, export marks missing source remuneration",
+                    key.3
+                ));
+                continue;
+            }
+        }
+        result.spreadsheet_metric(&location, &key.3, *expected, value);
     }
 }
 
@@ -362,4 +419,88 @@ fn compares_a_wide_rubric_summary_with_the_export_layout() -> anyhow::Result<()>
     assert_eq!(cell("considered value"), Some(23.into()));
     assert_eq!(cell("considered hours"), Some(3.into()));
     Ok(())
+}
+
+#[test]
+fn separates_repeated_rubrics_into_explicit_value_and_hours_groups() -> anyhow::Result<()> {
+    let mut worker = WorkerSheet::default();
+    worker
+        .rows
+        .insert(("2026-01".into(), "42".into()), (1, Default::default()));
+    let workers = BTreeMap::from([("01234567890".to_owned(), worker)]);
+    let mut range = Range::new((0, 0), (3, 4));
+    for (coordinate, cell) in [
+        ((0, 1), Data::String("Valor (R$)".into())),
+        ((0, 3), Data::String("Horas".into())),
+        ((1, 0), Data::String("Funcionário".into())),
+        ((1, 1), Data::Int(42)),
+        ((1, 2), Data::String("Total período (R$)".into())),
+        ((1, 3), Data::Int(42)),
+        ((1, 4), Data::String("Total de horas".into())),
+        ((2, 1), Data::String("Horas extras".into())),
+        ((2, 3), Data::String("Horas extras".into())),
+        ((3, 0), Data::String("TOTAL GERAL".into())),
+        ((3, 1), Data::Int(23)),
+        ((3, 2), Data::Int(23)),
+        ((3, 3), Data::Int(3)),
+        ((3, 4), Data::Int(3)),
+    ] {
+        range.set_value(coordinate, cell);
+    }
+    let mut result = Summaries::default();
+    read(Kind::ByRubric, 3, 0, &range, None, &workers, &mut result)?;
+    for (subject, rubric) in [(Subject::Company, ""), (Subject::RubricSubtotal, "42")] {
+        for (metric, value) in [("considered value", 23), ("considered hours", 3)] {
+            assert_eq!(
+                result
+                    .values
+                    .get(&(
+                        Kind::ByRubric,
+                        subject.clone(),
+                        rubric.into(),
+                        metric.into()
+                    ))
+                    .map(|record| record.2),
+                Some(value.into())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_blank_month_is_only_equivalent_to_a_reference_zero_with_source_coverage() {
+    let monthly_metric = (
+        Kind::Totals,
+        Subject::Worker("01234567890".into()),
+        String::new(),
+        "2026-01".into(),
+    );
+    let recognized = BTreeSet::from([Kind::Totals, Kind::ByRubric, Kind::Percentage]);
+    let expected = Summaries {
+        sheets: recognized.clone(),
+        values: BTreeMap::from([(monthly_metric, (1, 2, Decimal::ZERO))]),
+        ..Summaries::default()
+    };
+    let actual = Summaries {
+        sheets: recognized,
+        ..Summaries::default()
+    };
+    let mut comparison = Comparison::default();
+    compare(&expected, &actual, &BTreeMap::new(), &mut comparison);
+    assert_eq!(comparison.differences.len(), 1);
+
+    let mut worker = WorkerSheet::default();
+    worker.coverage.insert(
+        ("2026-01".into(), "42".into()),
+        BTreeSet::from(["Antes da admissão".into()]),
+    );
+    let mut comparison = Comparison::default();
+    compare(
+        &expected,
+        &actual,
+        &BTreeMap::from([("01234567890".into(), worker)]),
+        &mut comparison,
+    );
+    assert!(comparison.differences.is_empty());
 }

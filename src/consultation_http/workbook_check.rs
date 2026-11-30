@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+mod source_audit;
 mod workbook_summary;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,12 +28,39 @@ struct WorkerSheet {
     accumulated: Option<(usize, [Decimal; 2])>,
     coverage: BTreeMap<(String, String), BTreeSet<String>>,
     considered_cells: Vec<(u32, u32)>,
+    matriculas: BTreeSet<String>,
+    switches: BTreeMap<(String, String), BTreeSet<(bool, bool)>>,
+}
+
+impl WorkerSheet {
+    fn missing_month(&self, period: &str) -> bool {
+        let mut labels = self
+            .coverage
+            .iter()
+            .filter(|((month, _), _)| month == period)
+            .flat_map(|(_, labels)| labels);
+        let no_event = |label: &String| {
+            matches!(
+                label.as_str(),
+                "Antes da admissão"
+                    | "Após o desligamento"
+                    | "Entre vínculos"
+                    | "Remuneração esperada ausente"
+                    | "Cobertura desconhecida"
+                    | "Evento pendente"
+            )
+        };
+        labels.next().is_some_and(no_event) && labels.all(no_event)
+    }
 }
 
 struct Workbook {
     workers: BTreeMap<String, WorkerSheet>,
     summary: workbook_summary::Summaries,
     formulas: Vec<String>,
+    rate: Option<Decimal>,
+    applied: Option<Query>,
+    rubric_raw_totals: BTreeMap<String, Decimal>,
 }
 
 fn header(cell: &Data) -> String {
@@ -174,12 +202,36 @@ fn worker_sheet(
     let coverage_column = rows[index]
         .iter()
         .position(|cell| header(cell) == "cobertura");
+    let switches = rows[index]
+        .iter()
+        .position(|cell| header(cell).starts_with("incluir"))
+        .zip(
+            rows[index]
+                .iter()
+                .position(|cell| header(cell).starts_with("conta horas")),
+        );
     let mut identities = BTreeSet::new();
     let mut cpf = worker_identity(&rows[..index], mapped);
     let mut sheet = WorkerSheet {
         number,
         ..WorkerSheet::default()
     };
+    sheet.matriculas = rows[..index]
+        .iter()
+        .filter_map(|row| {
+            let position = row
+                .iter()
+                .position(|cell| matches!(header(cell).as_str(), "matricula" | "matriculas"))?;
+            row.get(position + 1)?.as_string()
+        })
+        .flat_map(|text| {
+            text.split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != "—")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let get = |row: &[Data], col| row.get(col).cloned().unwrap_or(Data::Empty);
     for (index0, row) in rows.iter().enumerate().skip(index + 1) {
         let row_number = offset + index0 + 1;
@@ -268,6 +320,21 @@ fn worker_sheet(
             .entry(key.clone())
             .or_insert((row_number, Cells::default()));
         entry.1.accumulate(cells);
+        if let Some((money, hours)) = switches {
+            let flag = |col| -> Result<bool> {
+                let value = number_cell(row.get(col).unwrap_or(&Data::Empty), number, row_number)?;
+                ensure!(
+                    value.is_some_and(|value| value.is_zero() || value == Decimal::ONE),
+                    "Invalid switch on worker sheet {number}, row {row_number}"
+                );
+                Ok(value == Some(Decimal::ONE))
+            };
+            sheet
+                .switches
+                .entry(key.clone())
+                .or_default()
+                .insert((flag(money)?, flag(hours)?));
+        }
         if let Some(text) = coverage_column.and_then(|column| get(row, column).as_string()) {
             sheet.coverage.entry(key).or_default().insert(text);
         }
@@ -362,38 +429,94 @@ fn workbook(path: &Path, mapping: Option<&Path>, generated: bool) -> Result<Work
     let mut summary = workbook_summary::Summaries::default();
     let mut formulas = Vec::new();
     let mut consolidated = Vec::new();
+    let mut rate = None;
+    let mut applied = None;
+    let mut rubric_raw_totals = BTreeMap::new();
     for (index, name) in xlsx.sheet_names().to_owned().iter().enumerate() {
-        let number = index + 1;
+        let sheet_number = index + 1;
         let label = header(&Data::String(name.clone()));
-        if matches!(label.as_str(), "leia me" | "leia-me" | "rubricas") {
-            continue;
-        }
         let data = xlsx
             .worksheet_range(name)
-            .map_err(|_| anyhow::anyhow!("Cannot read sheet {number}"))?;
+            .map_err(|_| anyhow::anyhow!("Cannot read sheet {sheet_number}"))?;
         let offset = data.start().map_or(0, |(row, _)| row as usize);
         let rows = data.rows().collect::<Vec<_>>();
+        if matches!(label.as_str(), "leia me" | "leia-me") {
+            for row in &rows {
+                if let [key, value, ..] = row {
+                    match header(key).as_str() {
+                        "consulta aplicada json" => {
+                            let query =
+                                value.as_string().context("Missing embedded export query")?;
+                            applied = Some(
+                                serde_json::from_str(&query)
+                                    .context("Invalid embedded export query")?,
+                            );
+                        }
+                        "percentual adicional" => rate = number(value)?,
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+        if label == "rubricas" {
+            if let Some((row, code, total)) = rows.iter().enumerate().find_map(|(row, cells)| {
+                let code = cells
+                    .iter()
+                    .position(|cell| matches!(header(cell).as_str(), "cod" | "cod rubrica"))?;
+                let total = cells
+                    .iter()
+                    .position(|cell| header(cell) == "total no periodo")?;
+                Some((row, code, total))
+            }) {
+                for cells in rows.iter().skip(row + 1) {
+                    let Some((code, value)) = cells
+                        .get(code)
+                        .and_then(Data::as_string)
+                        .zip(cells.get(total))
+                    else {
+                        continue;
+                    };
+                    if let Some(amount) = number(value)? {
+                        ensure!(
+                            rubric_raw_totals.insert(code, amount).is_none(),
+                            "Duplicate rubric in catalog raw totals"
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(kind) = workbook_summary::kind(&label) {
+            if kind == workbook_summary::Kind::Percentage && rate.is_none() {
+                for row in &rows {
+                    if let [key, value, ..] = row {
+                        if header(key).starts_with("percentual aplicado") {
+                            rate = number(value)?;
+                        }
+                    }
+                }
+            }
             let formulas = if generated {
                 Some(xlsx.worksheet_formula(name).map_err(|_| {
-                    anyhow::anyhow!("Cannot read consolidated formulas on sheet {number}")
+                    anyhow::anyhow!("Cannot read consolidated formulas on sheet {sheet_number}")
                 })?)
             } else {
                 None
             };
-            consolidated.push((kind, number, offset, data, formulas));
+            consolidated.push((kind, sheet_number, offset, data, formulas));
             continue;
         }
-        let (cpf,mut sheet)=worker_sheet(&rows,offset,number,ids.get(&number).copied())?
-            .with_context(||format!("Unrecognized worker worksheet {number}; required detail headers or rows are missing"))?;
+        let (cpf,mut sheet)=worker_sheet(&rows,offset,sheet_number,ids.get(&sheet_number).copied())?
+            .with_context(||format!("Unrecognized worker worksheet {sheet_number}; required detail headers or rows are missing"))?;
         if generated {
             let cached_formulas = xlsx
                 .worksheet_formula(name)
-                .map_err(|_| anyhow::anyhow!("Cannot read formulas on sheet {number}"))?;
+                .map_err(|_| anyhow::anyhow!("Cannot read formulas on sheet {sheet_number}"))?;
             for &cell in &sheet.considered_cells {
                 if cached_formulas.get_value(cell).is_none_or(String::is_empty) {
                     formulas.push(format!(
-                        "Generated worker sheet {number}, row {} · formula missing in column {}",
+                        "Generated worker sheet {sheet_number}, row {} · formula missing in column {}",
                         cell.0 + 1,
                         cell.1 + 1
                     ));
@@ -403,7 +526,7 @@ fn workbook(path: &Path, mapping: Option<&Path>, generated: bool) -> Result<Work
         sheet.name = name.clone();
         ensure!(
             workers.insert(cpf, sheet).is_none(),
-            "Worker appears more than once at sheet {number}"
+            "Worker appears more than once at sheet {sheet_number}"
         );
     }
     for (kind, number, offset, data, formulas) in consolidated {
@@ -425,6 +548,9 @@ fn workbook(path: &Path, mapping: Option<&Path>, generated: bool) -> Result<Work
         workers,
         summary,
         formulas,
+        rate,
+        applied,
+        rubric_raw_totals,
     })
 }
 
@@ -433,12 +559,12 @@ struct Comparison {
     differences: Vec<String>,
     representation: Vec<String>,
     rows: usize,
+    cache_noise: usize,
 }
 
 impl Comparison {
     fn metric(&mut self, where_: &str, field: &str, expected: Decimal, actual: Option<Decimal>) {
-        // Cached formula results use Excel's binary number representation.
-        if actual.map(|value| value.round_dp(8)) != Some(expected.round_dp(8)) {
+        if actual != Some(expected) {
             let actual_text = actual.map_or_else(|| "absent".into(), |value| value.to_string());
             let delta = actual
                 .and_then(|value| value.checked_sub(expected))
@@ -447,14 +573,35 @@ impl Comparison {
         }
     }
 
+    fn spreadsheet_metric(
+        &mut self,
+        where_: &str,
+        field: &str,
+        expected: Decimal,
+        actual: Option<Decimal>,
+    ) {
+        if let Some(actual) = actual {
+            // Excel stores up to 15 significant digits. Retain exact
+            // comparisons for XML and PostgreSQL outside this boundary.
+            if actual != expected
+                && actual.round_sf(15).is_some()
+                && actual.round_sf(15) == expected.round_sf(15)
+            {
+                self.cache_noise += 1;
+                return;
+            }
+        }
+        self.metric(where_, field, expected, actual);
+    }
+
     fn total(&mut self, where_: &str, expected: [Decimal; 2], actual: Option<&Figures>) {
-        self.metric(
+        self.spreadsheet_metric(
             where_,
             "considered value",
             expected[0],
             actual.map(|item| item.value),
         );
-        self.metric(
+        self.spreadsheet_metric(
             where_,
             "considered hours",
             expected[1],
@@ -469,15 +616,15 @@ impl Comparison {
         rate: Decimal,
         calculated: Option<&Percentage>,
     ) {
-        self.metric(where_, "percentage base", base, calculated.map(|p| p.base));
+        self.spreadsheet_metric(where_, "percentage base", base, calculated.map(|p| p.base));
         let additional = base * rate;
-        self.metric(
+        self.spreadsheet_metric(
             where_,
             "additional percentage",
             additional,
             calculated.map(|p| p.additional),
         );
-        self.metric(
+        self.spreadsheet_metric(
             where_,
             "amount including percentage",
             base + additional,
@@ -490,6 +637,7 @@ fn compare(
     expected: &BTreeMap<String, WorkerSheet>,
     actual: &CompleteReport,
     rate: Decimal,
+    archive: Option<&source_audit::Archive>,
 ) -> Comparison {
     let mut check = Comparison::default();
     let report = &actual.summary;
@@ -545,35 +693,50 @@ fn compare(
                     .push(format!("{location} outside reference profile"));
                 continue;
             }
+            let differences_before = check.differences.len();
             let actual = lines.get(&(period.as_str(), code.as_str()));
             let actual_quantity = actual.and_then(|line| line.original_quantity);
             if expected.original_quantity.is_some() || actual_quantity.is_some() {
                 // The workbook fills absent rubric quantities with zero on its comparison grid.
-                check.metric(
+                check.spreadsheet_metric(
                     &location,
                     "original quantity",
                     expected.original_quantity.unwrap_or_default(),
                     Some(actual_quantity.unwrap_or_default()),
                 );
             }
-            check.metric(
+            check.spreadsheet_metric(
                 &location,
                 "original value",
                 expected.original_value,
                 Some(actual.map_or(Decimal::ZERO, |line| line.original_value)),
             );
-            check.metric(
+            check.spreadsheet_metric(
                 &location,
                 "considered value",
                 expected.value,
                 Some(actual.map_or(Decimal::ZERO, |line| line.value)),
             );
-            check.metric(
+            check.spreadsheet_metric(
                 &location,
                 "considered hours",
                 expected.hours,
                 Some(actual.map_or(Decimal::ZERO, |line| line.hours)),
             );
+            if let Some(archive) = archive.filter(|_| check.differences.len() != differences_before)
+            {
+                let evidence = archive.context(cpf, period, code);
+                for difference in &mut check.differences[differences_before..] {
+                    difference.push_str(&format!(
+                        " · source {}",
+                        if evidence.is_empty() {
+                            "no effective monthly item".into()
+                        } else {
+                            evidence.join(" | ")
+                        }
+                    ));
+                }
+            }
             let subtotal = subtotals.entry(period.as_str()).or_default();
             subtotal[0] += expected.value;
             subtotal[1] += expected.hours;
@@ -674,6 +837,7 @@ async fn compare_private_reference_workbook() -> Result<()> {
         .ok()
         .map(|rate| Decimal::from_str_exact(&rate))
         .transpose()?
+        .or(expected.rate)
         .unwrap_or(Decimal::new(45, 3));
     let mut query = Query {
         company_id: std::env::var("ESOCIAL_REFERENCE_COMPANY_ID")
@@ -691,15 +855,48 @@ async fn compare_private_reference_workbook() -> Result<()> {
             .map(|id| id.parse())
             .transpose()?,
         rate: Some(rate),
+        page: 1,
         ..Query::default()
     };
     let periods =
         validate(&mut query).map_err(|_| anyhow::anyhow!("Invalid reference period or rate"))?;
-    let (dataset, _) = repository::snapshot(&crate::db::connect().await?, &query, &periods)
+    let pool = crate::db::connect().await?;
+    let mut archive_check = Comparison::default();
+    let mut archive = std::env::var_os("ESOCIAL_REFERENCE_ARCHIVE")
+        .map(|source| source_audit::Archive::read(Path::new(&source)))
+        .transpose()?;
+    if let Some(archive) = &mut archive {
+        archive
+            .compare_publication(&pool, query.company_id, &mut archive_check)
+            .await?;
+    }
+    let (dataset, _) = repository::snapshot(&pool, &query, &periods)
         .await
         .map_err(|_| anyhow::anyhow!("Cannot read the reference company consultation"))?;
+    if let Some(archive) = &archive {
+        let source_data = archive.dataset(dataset.company.clone(), &periods);
+        archive.compare_relationships(&expected.workers, &source_data, &mut archive_check);
+        let source_query = Query {
+            reference_profile: true,
+            ..query.clone()
+        };
+        let xml_report = calculate_all(&source_query, periods.clone(), source_data)?;
+        let mut xml_check = compare(&expected.workers, &xml_report, rate, Some(archive));
+        println!(
+            "Source to workbook: {} detail rows, {} differences.",
+            xml_check.rows,
+            xml_check.differences.len()
+        );
+        archive_check.differences.append(&mut xml_check.differences);
+        archive_check.cache_noise += xml_check.cache_noise;
+    }
     let actual = calculate_all(&query, periods, dataset)?;
-    let mut check = compare(&expected.workers, &actual, rate);
+    let mut check = compare(&expected.workers, &actual, rate, archive.as_ref());
+    check.differences.append(&mut archive_check.differences);
+    check
+        .representation
+        .append(&mut archive_check.representation);
+    check.cache_noise += archive_check.cache_noise;
     let exported = crate::consultation_export::xlsx(
         &query,
         &actual,
@@ -715,8 +912,12 @@ async fn compare_private_reference_workbook() -> Result<()> {
     use std::io::Write;
     file.write_all(&exported)?;
     let exported = workbook(file.path(), None, true)?;
-    workbook_summary::compare(&expected.summary, &exported.summary, &mut check);
-    check.differences.extend(exported.formulas);
+    let mut exported_check = compare_workbooks(&expected, &exported);
+    check.differences.append(&mut exported_check.differences);
+    check
+        .representation
+        .append(&mut exported_check.representation);
+    check.cache_noise += exported_check.cache_noise;
     print_comparison(&expected, check)
 }
 
@@ -724,9 +925,12 @@ fn print_comparison(expected: &Workbook, check: Comparison) -> Result<()> {
     for difference in &check.differences {
         eprintln!("Numerical or formula: {difference}");
     }
-    for difference in &check.representation {
-        eprintln!("Coverage or layout: {difference}");
+    if std::env::var_os("ESOCIAL_REFERENCE_VERBOSE").is_some() {
+        for difference in &check.representation {
+            eprintln!("Coverage or layout: {difference}");
+        }
     }
+    println!("Equivalent binary cache encodings: {}.", check.cache_noise);
     println!("Compared {} workers and {} detail rows. {} numerical or formula differences. {} coverage or layout notes.",
         expected.workers.len(),check.rows,check.differences.len(),check.representation.len());
     ensure!(
@@ -738,6 +942,69 @@ fn print_comparison(expected: &Workbook, check: Comparison) -> Result<()> {
 
 fn compare_workbooks(expected: &Workbook, actual: &Workbook) -> Comparison {
     let mut result = Comparison::default();
+    if let Some(rate) = expected.rate {
+        result.spreadsheet_metric("Percentage worksheet", "rate", rate, actual.rate);
+    }
+    let periods: BTreeSet<_> = expected
+        .workers
+        .values()
+        .flat_map(|worker| worker.rows.keys().map(|(month, _)| month))
+        .collect();
+    if let Some(query) = &actual.applied {
+        if periods.first().is_some_and(|first| **first != query.first)
+            || periods.last().is_some_and(|last| **last != query.last)
+            || query.rate != actual.rate
+            || query.group != GroupBy::Person
+            || query.worker.is_some()
+            || query.page != 1
+        {
+            result.differences.push(
+                "Embedded export query differs from workbook interval, percentage or CPF grouping"
+                    .into(),
+            );
+        }
+    } else {
+        result
+            .differences
+            .push("Missing embedded applied query in exported workbook".into());
+    }
+    for (code, cached) in &expected.rubric_raw_totals {
+        let raw_total = |workbook: &Workbook| {
+            workbook
+                .workers
+                .values()
+                .flat_map(|sheet| &sheet.rows)
+                .filter(|((_, rubric), _)| rubric == code)
+                .map(|(_, (_, amounts))| amounts.original_value)
+                .sum::<Decimal>()
+        };
+        let location = format!("Rubricas · {code}");
+        result.spreadsheet_metric(
+            &location,
+            "raw total in original grid",
+            *cached,
+            Some(raw_total(expected)),
+        );
+        result.spreadsheet_metric(
+            &location,
+            "raw total in export grid",
+            *cached,
+            Some(raw_total(actual)),
+        );
+    }
+    if expected
+        .workers
+        .values()
+        .all(|sheet| sheet.coverage.is_empty())
+        && actual
+            .workers
+            .values()
+            .any(|sheet| !sheet.coverage.is_empty())
+    {
+        result
+            .representation
+            .push("The export adds source coverage annotations to the worker grid".into());
+    }
     for (cpf, sheet) in &expected.workers {
         let Some(other) = actual.workers.get(cpf) else {
             result.differences.push(format!(
@@ -764,32 +1031,40 @@ fn compare_workbooks(expected: &Workbook, actual: &Workbook) -> Comparison {
                 "{location} · exported sheet {}, row {actual_row}",
                 other.number
             );
-            result.metric(
+            result.spreadsheet_metric(
                 &location,
                 "original quantity",
                 expected.original_quantity.unwrap_or_default(),
                 Some(actual.original_quantity.unwrap_or_default()),
             );
-            result.metric(
+            result.spreadsheet_metric(
                 &location,
                 "original value",
                 expected.original_value,
                 Some(actual.original_value),
             );
-            result.metric(
+            result.spreadsheet_metric(
                 &location,
                 "considered value",
                 expected.value,
                 Some(actual.value),
             );
-            result.metric(
+            result.spreadsheet_metric(
                 &location,
                 "considered hours",
                 expected.hours,
                 Some(actual.hours),
             );
+            if let Some(switches) = sheet.switches.get(&key) {
+                if other.switches.get(&key) != Some(switches) {
+                    result
+                        .differences
+                        .push(format!("{location} · rubric inclusion switches differ"));
+                }
+            }
             if expected.original_quantity.is_none() != actual.original_quantity.is_none()
-                || sheet.coverage.get(&key) != other.coverage.get(&key)
+                || (sheet.coverage.contains_key(&key)
+                    && sheet.coverage.get(&key) != other.coverage.get(&key))
             {
                 result.representation.push(format!(
                     "{location} · source coverage or blank quantity representation differs"
@@ -806,13 +1081,13 @@ fn compare_workbooks(expected: &Workbook, actual: &Workbook) -> Comparison {
         }
         for (period, (row, figures)) in &sheet.subtotals {
             let other_figures = other.subtotals.get(period).map(|(_, figures)| figures);
-            result.metric(
+            result.spreadsheet_metric(
                 &format!("Original sheet {}, row {row} · {period}", sheet.number),
                 "subtotal value",
                 figures[0],
                 other_figures.map(|f| f[0]),
             );
-            result.metric(
+            result.spreadsheet_metric(
                 &format!("Original sheet {}, row {row} · {period}", sheet.number),
                 "subtotal hours",
                 figures[1],
@@ -821,13 +1096,13 @@ fn compare_workbooks(expected: &Workbook, actual: &Workbook) -> Comparison {
         }
         if let Some((row, figures)) = sheet.accumulated {
             let other_figures = other.accumulated.map(|(_, figures)| figures);
-            result.metric(
+            result.spreadsheet_metric(
                 &format!("Original sheet {}, row {row}", sheet.number),
                 "accumulated value",
                 figures[0],
                 other_figures.map(|f| f[0]),
             );
-            result.metric(
+            result.spreadsheet_metric(
                 &format!("Original sheet {}, row {row}", sheet.number),
                 "accumulated hours",
                 figures[1],
@@ -842,7 +1117,12 @@ fn compare_workbooks(expected: &Workbook, actual: &Workbook) -> Comparison {
                 .push(format!("Unexpected exported worker sheet {}", sheet.number));
         }
     }
-    workbook_summary::compare(&expected.summary, &actual.summary, &mut result);
+    workbook_summary::compare(
+        &expected.summary,
+        &actual.summary,
+        &actual.workers,
+        &mut result,
+    );
     result.differences.extend(actual.formulas.iter().cloned());
     result
 }
@@ -932,11 +1212,31 @@ fn reads_fictional_xlsx_and_reports_individual_field_differences() -> Result<()>
         ..Query::default()
     };
     let actual = calculate_all(&query, vec!["2026-01".into()], input)?;
-    let check = compare(&expected.workers, &actual, Decimal::new(45, 3));
+    let check = compare(&expected.workers, &actual, Decimal::new(45, 3), None);
     assert_eq!(check.rows, REFERENCE_PROFILE.len());
     assert_eq!(
         check.differences,
         ["worker sheet 1, row 3 · 2026-01 · 42 · original value · expected 2.60, actual 2.50, difference -0.10"]
     );
+    Ok(())
+}
+
+#[test]
+fn spreadsheet_representation_is_checked_separately_from_exact_decimal_values() -> Result<()> {
+    let expected = Decimal::from_str_exact("8.359999999999999")?;
+    let original = Decimal::from_str_exact("8.36")?;
+    let mut check = Comparison::default();
+    check.spreadsheet_metric("test", "amount", expected, Some(original));
+    assert_eq!(check.cache_noise, 1);
+    assert!(check.differences.is_empty());
+
+    check.metric("test", "source amount", expected, Some(original));
+    check.spreadsheet_metric(
+        "test",
+        "amount",
+        expected,
+        Some(Decimal::from_str_exact("8.360000001")?),
+    );
+    assert_eq!(check.differences.len(), 2);
     Ok(())
 }
