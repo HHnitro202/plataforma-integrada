@@ -5,23 +5,17 @@
 //! - `package` and `formula` read and evaluate workbooks without stored results.
 //! - `layout` has the checks shared by `export` and `reference`.
 //! - `application` compares the report itself with exact decimals.
-#[allow(dead_code)]
+//! - `mutations` proves that unauthorized changes fail, using fictional data.
 mod application;
-#[allow(dead_code)]
+mod edit;
 mod export;
-#[allow(dead_code)]
 mod findings;
-#[allow(dead_code)]
+mod fixture;
 mod formula;
-#[allow(dead_code)]
 mod layout;
-#[allow(dead_code)]
 mod model;
-#[allow(dead_code)]
+mod mutations;
 mod package;
-#[allow(dead_code)]
 mod reference;
-#[allow(dead_code)]
 mod source_audit;
-#[allow(dead_code)]
 mod spec;
