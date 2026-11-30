@@ -1,4 +1,5 @@
 use crate::{
+    consultation_period::{period_problem, PeriodOptions},
     esocial::{currency, number},
     registry::{browser_only, registration_input::format_number},
 };
@@ -11,7 +12,7 @@ use module_esocial::{consultation::*, model::Decimal, registry::Status};
 use platform_core::identifier::IdentifierKind;
 
 #[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
-use crate::registry::api;
+use crate::{consultation_period::period_options, registry::api};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -26,7 +27,7 @@ struct Screen {
     applied: RwSignal<Option<Query>>,
     result: RwSignal<Option<Report>>,
     companies: RwSignal<Vec<CompanyOption>>,
-    competences: RwSignal<Vec<String>>,
+    period_options: RwSignal<PeriodOptions>,
     percentage: RwSignal<String>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
@@ -90,6 +91,10 @@ impl Screen {
                 .set(Some("Informe um percentual de zero a 100%.".into()));
             return;
         };
+        if let Some(problem) = period_problem(&query.first, &query.last) {
+            self.error.set(Some(problem.into()));
+            return;
+        }
         self.load(query);
     }
 
@@ -144,7 +149,7 @@ impl Screen {
             self.result.set(None);
             self.error.set(None);
             self.percentage.set(String::new());
-            self.competences.set(Vec::new());
+            self.period_options.set(PeriodOptions::default());
             self.period_busy.set(company_id > 0);
             self.periods_loaded.set(false);
             self.rules_open.set(false);
@@ -164,11 +169,7 @@ impl Screen {
                     self.period_busy.set(false);
                     match result {
                         Ok(periods) => {
-                            self.query.update(|q| {
-                                q.first = periods.first().cloned().unwrap_or_default();
-                                q.last = periods.last().cloned().unwrap_or_default();
-                            });
-                            self.competences.set(periods);
+                            self.period_options.set(period_options(&periods));
                             self.periods_loaded.set(true);
                         }
                         Err(error) => self.error.set(Some(error)),
@@ -280,7 +281,7 @@ pub(crate) fn ConsultationPage() -> AnyView {
         applied: RwSignal::new(None),
         result: RwSignal::new(None),
         companies: RwSignal::new(Vec::new()),
-        competences: RwSignal::new(Vec::new()),
+        period_options: RwSignal::new(PeriodOptions::default()),
         percentage: RwSignal::new(String::new()),
         error: RwSignal::new(None),
         busy: RwSignal::new(false),
@@ -351,6 +352,7 @@ fn Filters(screen: Screen) -> AnyView {
                         }).collect_view()}
                     </select>
                 </label>
+                <PeriodPicker screen/>
                 <label class="payroll-field">"Competência inicial"
                     <input type="month" required disabled=move ||screen.period_busy.get()
                         prop:value=move || query.with(|q|q.first.clone())
@@ -395,7 +397,7 @@ fn Filters(screen: Screen) -> AnyView {
             </div>
             <AdvancedFilters screen/>
             {move || {
-                let count=screen.competences.with(Vec::len);
+                let count=screen.period_options.with(|options| options.competence_count);
                 if count > 0 { Some(format!("{count} competências com remuneração efetiva.")) }
                 else if screen.periods_loaded.get() {
                     Some("Nenhuma competência com remuneração efetiva. Você pode informar um intervalo para consultar pendências ou vínculos cadastrados.".into())
@@ -409,6 +411,46 @@ fn Filters(screen: Screen) -> AnyView {
             </div>
         </form>
     }.into_any()
+}
+
+#[component]
+fn PeriodPicker(screen: Screen) -> impl IntoView {
+    let query = screen.query;
+    view! {
+        <label class="payroll-field">"Período disponível"
+            <select disabled=move || screen.period_options.with(|options| options.presets.is_empty())
+                on:change=move |event| {
+                    let value = event_target_value(&event);
+                    if let Some((first, last)) = value.split_once('/') {
+                        query.update(|query| {
+                            query.first = first.to_owned();
+                            query.last = last.to_owned();
+                        });
+                    }
+                }>
+                <option value="" disabled prop:selected=move || {
+                    query.with(|query| screen.period_options.with(|options| {
+                        !options.presets.iter().any(|preset| {
+                            preset.first == query.first && preset.last == query.last
+                        })
+                    }))
+                }>"Escolha um período ou informe as competências"</option>
+                {move || screen.period_options.with(|options| {
+                    options.presets.iter().map(|period| {
+                        let first = period.first.clone();
+                        let last = period.last.clone();
+                        let value = format!("{first}/{last}");
+                        let label = format!("{} · {first} a {last}", period.label);
+                        view! {
+                            <option value=value prop:selected=move || query.with(|query| query.first == first && query.last == last)>
+                                {label}
+                            </option>
+                        }
+                    }).collect_view()
+                })}
+            </select>
+        </label>
+    }
 }
 
 #[component]

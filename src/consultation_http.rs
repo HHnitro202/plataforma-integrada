@@ -182,7 +182,7 @@ fn validate(query: &mut Query) -> Result<Vec<String>, Problem> {
     loop {
         let period = date.format("%Y-%m").to_string();
         periods.push(period.clone());
-        if periods.len() > 60 {
+        if periods.len() > crate::consultation_period::MAX_MONTHS {
             return Err(Problem::input(
                 "Selecione um intervalo de até 60 competências.",
             ));
