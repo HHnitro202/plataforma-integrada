@@ -1,4 +1,8 @@
-use crate::esocial_http::loopback_browser_request;
+use crate::{
+    auth::{self, Principal},
+    esocial_http::loopback_browser_request,
+};
+use axum::Extension;
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, StatusCode},
@@ -33,6 +37,7 @@ struct Service {
 #[derive(Clone)]
 struct Draft {
     started: Instant,
+    owner: (Uuid, Uuid),
     catalog: i64,
     profile: Option<i64>,
     provenance: String,
@@ -128,6 +133,7 @@ struct Name {
 
 async fn create_catalog(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Json(input): Json<Name>,
 ) -> Result<Json<i64>> {
     let source = input.source.as_deref().unwrap_or_default().trim();
@@ -136,30 +142,54 @@ async fn create_catalog(
         valid_text(name, 160) && valid_text(source, 160),
         "Informe o nome e o sistema de folha.",
     )?;
-    let id = sqlx::query_scalar(
+    let mut tx = write_tx(&service.pool).await?;
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO core.rubric_catalogs(name,source) VALUES($1,$2) RETURNING id",
     )
     .bind(name)
     .bind(source)
-    .fetch_one(&service.pool)
+    .fetch_one(&mut *tx)
     .await?;
+    auth::audit_change(
+        &mut tx,
+        &who,
+        "create_catalog",
+        "catalog",
+        Some(id.to_string()),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Json(id))
 }
 
 async fn create_profile(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Json(input): Json<Name>,
 ) -> Result<Json<i64>> {
     let name = input.name.trim();
     ensure(valid_text(name, 160), "Informe o nome do perfil.")?;
-    Ok(Json(
-        sqlx::query_scalar(
-            "INSERT INTO esocial.calculation_profiles(name) VALUES($1) RETURNING id",
-        )
-        .bind(name)
-        .fetch_one(&service.pool)
-        .await?,
-    ))
+    let mut tx = write_tx(&service.pool).await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO esocial.calculation_profiles(name) VALUES($1) RETURNING id",
+    )
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+    auth::audit_change(
+        &mut tx,
+        &who,
+        "create_profile",
+        "profile",
+        Some(id.to_string()),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(id))
 }
 
 #[derive(Default, Deserialize)]
@@ -333,6 +363,7 @@ struct Save {
 
 async fn save_definition(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(catalog): Path<i64>,
     Json(mut save): Json<Save>,
 ) -> Result<Json<i64>> {
@@ -372,6 +403,7 @@ async fn save_definition(
           SET include_value=excluded.include_value,count_hours=excluded.count_hours")
             .bind(profile).bind(id).bind(flags.include_value).bind(flags.count_hours).execute(&mut *tx).await?;
     }
+    auth::audit_change(&mut tx, &who, "save_definition", "rubric", None, None, None).await?;
     tx.commit().await?;
     Ok(Json(id))
 }
@@ -386,6 +418,7 @@ async fn insert_definition(conn: &mut PgConnection, catalog: i64, d: &Definition
 
 async fn import(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(catalog): Path<i64>,
     Query(filter): Query<Filter>,
     mut multipart: Multipart,
@@ -438,6 +471,7 @@ async fn import(
         id,
         Draft {
             started: Instant::now(),
+            owner: who.owner(),
             catalog,
             profile: filter.profile_id,
             provenance,
@@ -516,13 +550,25 @@ struct Review {
     confirm: bool,
 }
 
-async fn cancel_review(State(service): State<Arc<Service>>, Path(id): Path<Uuid>) -> StatusCode {
-    service.drafts.lock().unwrap().remove(&id);
-    StatusCode::NO_CONTENT
+async fn cancel_review(
+    State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    let mut drafts = service.drafts.lock().unwrap();
+    if !drafts
+        .get(&id)
+        .is_some_and(|draft| who.owns(draft.owner) && draft.started.elapsed() < TTL)
+    {
+        return Err(auth::Error::Denied.into());
+    }
+    drafts.remove(&id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn review(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
     Json(mut input): Json<Review>,
 ) -> Result<Json<Preview>> {
@@ -531,7 +577,7 @@ async fn review(
         .lock()
         .unwrap()
         .get(&id)
-        .filter(|draft| draft.started.elapsed() < TTL)
+        .filter(|draft| draft.started.elapsed() < TTL && who.owns(draft.owner))
         .cloned()
         .ok_or_else(|| Problem::conflict("A revisão expirou. Envie o arquivo novamente."))?;
     ensure(
@@ -569,6 +615,18 @@ async fn review(
             }
         }
     }
+    if input.confirm {
+        auth::audit_change(
+            &mut tx,
+            &who,
+            "confirm_rubrics",
+            "catalog",
+            Some(draft.catalog.to_string()),
+            None,
+            None,
+        )
+        .await?;
+    }
     tx.commit().await?;
     if input.confirm {
         service.drafts.lock().unwrap().remove(&id);
@@ -581,8 +639,10 @@ async fn review(
 
 async fn company_rules(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(company): Path<i64>,
 ) -> Result<Json<CompanyRules>> {
+    who.company(&service.pool, "payroll.read", company).await?;
     let assignments = sqlx::query_scalar::<_,sqlx::types::Json<Assignment>>(
         r#"SELECT to_jsonb(a) FROM esocial.company_catalogs a WHERE company_id=$1 ORDER BY "first" DESC LIMIT 501"#)
         .bind(company).fetch_all(&service.pool).await?;
@@ -604,13 +664,15 @@ async fn company_rules(
 
 async fn catalog_links(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(catalog): Path<i64>,
 ) -> Result<Json<CatalogLinks>> {
     let assignments = sqlx::query_scalar::<_, sqlx::types::Json<Assignment>>(
         r#"SELECT to_jsonb(a) FROM esocial.company_catalogs a
-            WHERE catalog_id=$1 ORDER BY company_id,"first" DESC LIMIT 10001"#,
+            WHERE catalog_id=$1 AND company_id=ANY($2) ORDER BY company_id,"first" DESC LIMIT 10001"#,
     )
     .bind(catalog)
+    .bind(who.scope(&service.pool, "companies.access").await?)
     .fetch_all(&service.pool)
     .await?;
     ensure(
@@ -621,10 +683,11 @@ async fn catalog_links(
         "SELECT id FROM esocial.calculation_profiles WHERE active AND id IN (
             SELECT r.profile_id FROM esocial.calculation_profile_rules r
               JOIN core.rubric_definitions d ON d.id=r.definition_id WHERE d.catalog_id=$1
-            UNION SELECT a.profile_id FROM esocial.company_catalogs a WHERE a.catalog_id=$1)
+            UNION SELECT a.profile_id FROM esocial.company_catalogs a WHERE a.catalog_id=$1 AND a.company_id=ANY($2))
           ORDER BY id",
     )
     .bind(catalog)
+    .bind(who.scope(&service.pool, "companies.access").await?)
     .fetch_all(&service.pool)
     .await?;
     Ok(Json(CatalogLinks {
@@ -635,9 +698,12 @@ async fn catalog_links(
 
 async fn assign(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(company): Path<i64>,
     Json(a): Json<Assignment>,
 ) -> Result<Json<()>> {
+    who.company(&service.pool, "registry.write", company)
+        .await?;
     ensure(
         company > 0 && validity(&a.first, a.last.as_deref()),
         "Informe empresa e vigência válidas.",
@@ -658,15 +724,28 @@ async fn assign(
     sqlx::query(r#"INSERT INTO esocial.company_catalogs(company_id,catalog_id,profile_id,"first","last")
              VALUES($1,$2,$3,$4,$5) ON CONFLICT(company_id,"first") DO UPDATE SET "last"=excluded."last""#)
         .bind(company).bind(a.catalog_id).bind(a.profile_id).bind(&a.first).bind(&a.last).execute(&mut *tx).await?;
+    auth::audit_change(
+        &mut tx,
+        &who,
+        "assign_catalog",
+        "catalog_assignment",
+        None,
+        Some(company),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(()))
 }
 
 async fn save_exception(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(company): Path<i64>,
     Json(mut input): Json<Exception>,
 ) -> Result<Json<()>> {
+    who.company(&service.pool, "registry.write", company)
+        .await?;
     normalize(&mut input.definition)?;
     let flags = input
         .switches
@@ -678,15 +757,27 @@ async fn save_exception(
         SET description=excluded.description,include_value=excluded.include_value,count_hours=excluded.count_hours,effective_until=excluded.effective_until")
         .bind(company).bind(d.code).bind(d.table).bind(d.first).bind(d.last).bind(d.description)
         .bind(flags.include_value).bind(flags.count_hours).execute(&mut *tx).await?;
+    auth::audit_change(
+        &mut tx,
+        &who,
+        "save_rubric_exception",
+        "rubric_exception",
+        None,
+        Some(company),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(()))
 }
 
 async fn observations(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     Path(company): Path<i64>,
     Query(filter): Query<Filter>,
 ) -> Result<Json<Vec<Observation>>> {
+    who.company(&service.pool, "payroll.read", company).await?;
     let rows = sqlx::query_scalar::<_,sqlx::types::Json<Observation>>(
        r#"WITH evidence AS (
          SELECT x.code,x."table",x.description,x.nature,x.kind,coalesce(x."first",d.metadata->>'competence') "first",x."last",x.source,d.xml_hash
@@ -761,5 +852,17 @@ fn ensure(condition: bool, message: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Problem::input(message))
+    }
+}
+
+impl From<auth::Error> for Problem {
+    fn from(error: auth::Error) -> Self {
+        match error {
+            auth::Error::Denied => Self(
+                StatusCode::FORBIDDEN,
+                "Você não tem acesso a este recurso.".into(),
+            ),
+            _ => Self::unavailable(),
+        }
     }
 }

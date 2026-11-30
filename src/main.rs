@@ -6,7 +6,7 @@ async fn main() -> anyhow::Result<()> {
     use leptos_axum::{generate_route_list, LeptosRoutes};
     use platform_web::{
         app::{shell, App},
-        db, esocial_http, ingest_jobs,
+        auth, db, esocial_http, ingest_jobs,
     };
     use std::net::SocketAddr;
 
@@ -28,6 +28,11 @@ async fn main() -> anyhow::Result<()> {
             let pool = db::connect().await?;
             sqlx::migrate!("./migrations").run(&pool).await?;
             println!("Database migrations complete");
+            return Ok(());
+        },
+        Some(mode @ ("--provision-admin" | "--recover-admin")) if args.len() == 2 => {
+            anyhow::ensure!(std::io::IsTerminal::is_terminal(&std::io::stdout()), "Run administrator provisioning from a private interactive console");
+            println!("{}", auth::provision(db::connect().await?, mode, &args[1]).await?);
             return Ok(());
         },
         Some("--worker") if args.len() == 1 || (args.len() == 2 && args[1] == "--once") => {
@@ -57,7 +62,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let pool = db::pool()?.clone();
     let routes = generate_route_list(App);
+    let access = auth::Service::from_env(pool.clone())?;
     let app = Router::new()
+        .merge(auth::routes(access.clone()))
         .merge(ingest_jobs::routes(pool.clone(), ingestion.clone()))
         .merge(platform_web::pending_http::routes(db::pool()?.clone()))
         .merge(platform_web::rubric_http::routes(db::pool()?.clone()))
@@ -69,10 +76,16 @@ async fn main() -> anyhow::Result<()> {
         ))
         .route("/health/live", get(|| async { StatusCode::OK }))
         .leptos_routes(&options, routes, {
+            if let Some(parts) = use_context::<axum::http::request::Parts>() {
+                if let Some(principal) = parts.extensions.get::<auth::Principal>() {
+                    provide_context(principal.clone());
+                }
+            }
             let options = options.clone();
             move || shell(options.clone())
         })
         .fallback(leptos_axum::file_and_error_handler(shell))
+        .layer(middleware::from_fn_with_state(access, auth::protect))
         .layer(middleware::from_fn(require_loopback_for_app))
         .with_state(options);
     let listener = tokio::net::TcpListener::bind(addr).await?;

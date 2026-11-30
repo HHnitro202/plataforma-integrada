@@ -1,4 +1,5 @@
 use super::{repository as repo, Problem, Result};
+use crate::auth::{self, Principal};
 use module_esocial::{
     registry::{
         Counts, Disposition, Field, Issue, PreviewRow, Review, ReviewEdit, Status, WorkerInput,
@@ -165,7 +166,7 @@ pub async fn plan(conn: &mut PgConnection, draft: &Draft) -> Result<Plan> {
                 .push("Escolha qual empresa legada corresponde a este empregador.".into());
         }
         review.legal_name = if let Some(id) = review.company_id {
-            repo::companies(conn, "", Some(id))
+            repo::companies(conn, "", Some(id), None)
                 .await?
                 .pop()
                 .ok_or(Problem::conflict("Empresa indisponível."))?
@@ -371,14 +372,19 @@ fn add(row: &mut PreviewRow, field: Field, message: &str) {
 
 pub async fn confirm(
     pool: &PgPool,
+    who: &Principal,
     draft: &Draft,
     fingerprint: &str,
     id: Uuid,
     source: &str,
     hash: &str,
 ) -> Result<Counts> {
+    let scope = who.scope(pool, "registry.write").await?;
+    let create = who.has_global(pool, "companies.create").await?;
+    who.global(pool, "people.identity").await?;
     let mut tx = repo::begin(pool).await?;
     let latest = plan(&mut tx, draft).await?;
+    check_scope(&latest.review, &scope, create)?;
     if !latest.review.ready || latest.fingerprint != fingerprint {
         return Err(Problem::conflict(
             "O cadastro mudou após a revisão. Revise a proposta novamente.",
@@ -406,6 +412,16 @@ pub async fn confirm(
     )
     .await?;
     repo::apply_rows(&mut tx, company, id, &draft.hash, &latest.rows).await?;
+    auth::audit_change(
+        &mut tx,
+        who,
+        "confirm_registry",
+        "registry_import",
+        Some(id.to_string()),
+        Some(company),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(latest.review.counts)
 }
@@ -431,5 +447,18 @@ pub async fn audit(
     .bind(company)
     .execute(conn)
     .await?;
+    Ok(())
+}
+
+pub fn check_scope(review: &Review, scope: &[i64], create: bool) -> Result<()> {
+    if review.company_id.is_some_and(|id| !scope.contains(&id))
+        || review
+            .candidates
+            .iter()
+            .any(|company| !scope.contains(&company.id))
+        || (review.company_id.is_none() && review.candidates.is_empty() && !create)
+    {
+        return Err(auth::Error::Denied.into());
+    }
     Ok(())
 }

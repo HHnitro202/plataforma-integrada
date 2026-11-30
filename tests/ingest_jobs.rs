@@ -1,5 +1,9 @@
 #![cfg(feature = "ssr")]
 
+#[path = "support/identity.rs"]
+#[allow(dead_code)]
+mod identity;
+
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
@@ -88,8 +92,17 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
         .get_database()
         .is_some_and(|name| name.starts_with("ingestion_test")));
     let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let owner = PgConnectOptions::from_str(&std::env::var("INGEST_TEST_OWNER").unwrap()).unwrap();
+    assert!(owner
+        .get_database()
+        .is_some_and(|name| name.starts_with("ingestion_test")));
+    let owner = PgPoolOptions::new().connect_with(owner).await.unwrap();
+    identity::seed(&owner, true).await;
     let config = Config::from_env(None).unwrap();
-    let app: Router = ingest_jobs::routes(pool.clone(), Some(config.clone()));
+    let app = identity::secured(
+        ingest_jobs::routes(pool.clone(), Some(config.clone())),
+        pool.clone(),
+    );
 
     let first = enqueue(&app, &synthetic::remuneration_zip()).await;
     assert_eq!(state(&pool, first).await, ("queued".into(), 0, 0, 0));
@@ -218,7 +231,7 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
         )
         .await
         .0,
-        404
+        403
     );
     bulk_publication_and_recovery(&pool, &config, &app).await;
     cadastral_recovery(&pool, &config, &app).await;
@@ -266,7 +279,10 @@ async fn api(
 
 async fn consult(pool: &PgPool, id: i64) -> Value {
     // A fresh router has no access to the upload store or original request.
-    let report: Router = platform_web::consultation_http::routes(pool.clone());
+    let report = identity::secured(
+        platform_web::consultation_http::routes(pool.clone()),
+        pool.clone(),
+    );
     let (status, body) = api(
         &report,
         "POST",
@@ -460,7 +476,10 @@ async fn submit(pool: &PgPool, config: &Config, app: &Router, input: &[u8]) -> U
 
 async fn export_contains_name(pool: &PgPool, company: i64, name: &str) {
     use calamine::Reader;
-    let report: Router = platform_web::consultation_http::routes(pool.clone());
+    let report = identity::secured(
+        platform_web::consultation_http::routes(pool.clone()),
+        pool.clone(),
+    );
     let response = report.oneshot(
         Request::post("/api/esocial/consulta/exportar/xlsx")
             .header("host", "localhost")
@@ -573,6 +592,10 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
     .execute(pool)
     .await
     .unwrap();
+    // A prior index retained employer scope independently from cadastral evidence.
+    sqlx::query("INSERT INTO esocial.archive_import_documents(import_id,ordinal,xml_hash,xml_bytes,metadata)
+      VALUES($1,1,repeat('b',64),1,'{\"employer_type\":\"1\",\"employer_number\":\"45450000\"}')")
+        .bind(legacy).execute(pool).await.unwrap();
     let path = format!("/api/esocial/import-jobs/{legacy}/cadastral-backfill");
     let (code, reply) = api(app, "POST", &path, None).await;
     assert_eq!(code, StatusCode::ACCEPTED);
@@ -592,7 +615,10 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
         person_name(pool, "00100000000").await.as_deref(),
         Some("Nome fictício provisório")
     );
-    let pending: Router = platform_web::pending_http::routes(pool.clone());
+    let pending = identity::secured(
+        platform_web::pending_http::routes(pool.clone()),
+        pool.clone(),
+    );
     let (status, queue) = api(&pending, "GET", "/api/esocial/pendencias", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(queue["items"]

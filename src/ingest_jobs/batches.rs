@@ -1,4 +1,5 @@
 use super::repository::{enqueue, QUOTA_LOCK};
+use crate::auth::{audit_change, Principal};
 use serde::Serialize;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -19,6 +20,7 @@ pub struct Batch {
 
 pub async fn create(
     pool: &PgPool,
+    who: &Principal,
     files: Vec<FileSpec>,
     budget: u64,
     local: bool,
@@ -37,11 +39,15 @@ pub async fn create(
         return Ok(None);
     }
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO esocial.import_batches(id,state) VALUES($1,$2)")
-        .bind(id)
-        .bind(if local { "submitted" } else { "draft" })
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO esocial.import_batches(id,state,owner_user,owner_session) VALUES($1,$2,$3,$4)",
+    )
+    .bind(id)
+    .bind(if local { "submitted" } else { "draft" })
+    .bind(who.user_id)
+    .bind(who.session_id)
+    .execute(&mut *tx)
+    .await?;
     let mut jobs = Vec::with_capacity(files.len());
     for file in files {
         let job = Uuid::new_v4();
@@ -63,6 +69,20 @@ pub async fn create(
         }
         jobs.push(job);
     }
+    audit_change(
+        &mut tx,
+        who,
+        if local {
+            "submit_local_batch"
+        } else {
+            "create_import_draft"
+        },
+        "import_batch",
+        Some(id.to_string()),
+        None,
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Some(Batch { id, jobs }))
 }
@@ -76,12 +96,17 @@ pub enum Upload<'a> {
     },
 }
 
-pub async fn start_upload(pool: &PgPool, id: Uuid) -> sqlx::Result<Upload<'static>> {
+pub async fn start_upload(
+    pool: &PgPool,
+    id: Uuid,
+    who: &Principal,
+) -> sqlx::Result<Upload<'static>> {
     let mut tx = pool.begin().await?;
     // The batch lock serializes staging, submit and cancellation for this selection.
     let Some(state) = sqlx::query_scalar::<_, String>("SELECT b.state FROM esocial.import_batches b
-        JOIN esocial.archive_imports i ON i.batch_id=b.id WHERE i.id=$1 AND i.source='upload' FOR UPDATE OF b")
-        .bind(id).fetch_optional(&mut *tx).await? else { return Ok(Upload::Missing) };
+        JOIN esocial.archive_imports i ON i.batch_id=b.id WHERE i.id=$1 AND i.source='upload' AND b.owner_user=$2 AND b.owner_session=$3
+        AND b.touched_at>clock_timestamp()-interval '1 hour' FOR UPDATE OF b")
+        .bind(id).bind(who.user_id).bind(who.session_id).fetch_optional(&mut *tx).await? else { return Ok(Upload::Missing) };
     let (bytes, hash): (i64, Option<String>) = sqlx::query_as(
         "SELECT reserved_bytes,source_hash
         FROM esocial.archive_imports WHERE id=$1",
@@ -123,11 +148,11 @@ pub async fn stage(
     tx.commit().await
 }
 
-pub async fn submit(pool: &PgPool, batch: Uuid) -> sqlx::Result<bool> {
+pub async fn submit(pool: &PgPool, batch: Uuid, who: &Principal) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     let state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM esocial.import_batches WHERE id=$1 FOR UPDATE")
-            .bind(batch)
+        sqlx::query_scalar("SELECT state FROM esocial.import_batches WHERE id=$1 AND owner_user=$2 AND owner_session=$3 AND touched_at>clock_timestamp()-interval '1 hour' FOR UPDATE")
+            .bind(batch).bind(who.user_id).bind(who.session_id)
             .fetch_optional(&mut *tx)
             .await?;
     match state.as_deref() {
@@ -156,16 +181,31 @@ pub async fn submit(pool: &PgPool, batch: Uuid) -> sqlx::Result<bool> {
         .bind(batch)
         .execute(&mut *tx)
         .await?;
+    audit_change(
+        &mut tx,
+        who,
+        "submit_import_batch",
+        "import_batch",
+        Some(batch.to_string()),
+        None,
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
 
-pub async fn cancel(pool: &PgPool, batch: Uuid) -> sqlx::Result<Option<Vec<Uuid>>> {
+pub async fn cancel(
+    pool: &PgPool,
+    batch: Uuid,
+    who: &Principal,
+) -> sqlx::Result<Option<Vec<Uuid>>> {
     let mut tx = pool.begin().await?;
     let changed = sqlx::query(
-        "UPDATE esocial.import_batches SET state='cancelled' WHERE id=$1 AND state='draft'",
+        "UPDATE esocial.import_batches SET state='cancelled' WHERE id=$1 AND owner_user=$2 AND owner_session=$3 AND state='draft'
+          AND touched_at>clock_timestamp()-interval '1 hour'",
     )
-    .bind(batch)
+    .bind(batch).bind(who.user_id).bind(who.session_id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -173,6 +213,16 @@ pub async fn cancel(pool: &PgPool, batch: Uuid) -> sqlx::Result<Option<Vec<Uuid>
         return Ok(None);
     }
     let files = mark_cancelled(&mut tx, batch, "batch_cancelled").await?;
+    audit_change(
+        &mut tx,
+        who,
+        "cancel_import_draft",
+        "import_batch",
+        Some(batch.to_string()),
+        None,
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Some(files))
 }

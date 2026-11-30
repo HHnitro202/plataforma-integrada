@@ -2,9 +2,12 @@ mod repository;
 #[cfg(test)]
 mod workbook_check;
 
-use crate::esocial_http::loopback_browser_request;
+use crate::{
+    auth::{self, Principal},
+    esocial_http::loopback_browser_request,
+};
 use axum::{
-    extract::{rejection::JsonRejection, DefaultBodyLimit, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Extension, State},
     http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -42,8 +45,15 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
 
 async fn companies(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
 ) -> Result<Json<Vec<CompanyOption>>, Problem> {
-    Ok(Json(repository::companies(&service.pool).await?))
+    Ok(Json(
+        repository::companies(
+            &service.pool,
+            &who.scope(&service.pool, "payroll.read").await?,
+        )
+        .await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -53,9 +63,12 @@ struct CompanyRequest {
 
 async fn competences(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     data: Result<Json<CompanyRequest>, JsonRejection>,
 ) -> Result<Json<Vec<String>>, Problem> {
     let Json(input) = data.map_err(Problem::json)?;
+    who.company(&service.pool, "payroll.read", input.company_id)
+        .await?;
     Ok(Json(
         repository::competences(&service.pool, input.company_id).await?,
     ))
@@ -63,9 +76,12 @@ async fn competences(
 
 async fn report(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     data: Result<Json<Query>, JsonRejection>,
 ) -> Result<Json<Report>, Problem> {
     let Json(mut query) = data.map_err(Problem::json)?;
+    who.company(&service.pool, "payroll.read", query.company_id)
+        .await?;
     let periods = validate(&mut query)?;
     let capacity = service.capacity.clone().try_acquire_owned().map_err(|_| {
         Problem(
@@ -102,9 +118,12 @@ async fn report(
 
 async fn export_xlsx(
     State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
     data: Result<Json<Query>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let Json(mut query) = data.map_err(Problem::json)?;
+    who.company(&service.pool, "payroll.export", query.company_id)
+        .await?;
     query.page = 1;
     query.worker = None;
     let periods = validate(&mut query)?;
@@ -124,6 +143,7 @@ async fn export_xlsx(
         "horas-extras-empresa-{}-{}-{}.xlsx",
         query.company_id, query.first, query.last
     );
+    let company_id = query.company_id;
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let bytes = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -149,6 +169,20 @@ async fn export_xlsx(
             )
         }
     })?;
+    who.company(&service.pool, "payroll.export", company_id)
+        .await?;
+    let mut tx = service.pool.begin().await?;
+    auth::audit_change(
+        &mut tx,
+        &who,
+        "export_xlsx",
+        "report",
+        None,
+        Some(company_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
     Ok((
         [
             (
@@ -293,5 +327,16 @@ impl From<sqlx::Error> for Problem {
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         (self.0, Json(serde_json::json!({"message": self.1}))).into_response()
+    }
+}
+
+impl From<auth::Error> for Problem {
+    fn from(error: auth::Error) -> Self {
+        match error {
+            auth::Error::Denied => {
+                Self(StatusCode::FORBIDDEN, "Você não tem acesso a esta empresa.")
+            }
+            _ => Self::unavailable(),
+        }
     }
 }

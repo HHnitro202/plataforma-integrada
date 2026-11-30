@@ -4,10 +4,11 @@ use sqlx::{FromRow, PgConnection, PgPool};
 
 type Result<T> = std::result::Result<T, Problem>;
 
-pub(super) async fn companies(pool: &PgPool) -> Result<Vec<CompanyOption>> {
+pub(super) async fn companies(pool: &PgPool, scope: &[i64]) -> Result<Vec<CompanyOption>> {
     let rows = sqlx::query_as::<_, (i64, String)>(
-        "SELECT id,legal_name FROM core.companies ORDER BY legal_name,id LIMIT 10001",
+        "SELECT id,legal_name FROM core.companies WHERE id=ANY($1) ORDER BY legal_name,id LIMIT 10001",
     )
+    .bind(scope)
     .fetch_all(pool)
     .await?;
     if rows.len() > 10000 {

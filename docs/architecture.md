@@ -91,3 +91,11 @@ S-2200, S-2205, S-2206, S-2299 and their applicable S-3000 events are parsed int
 The job publishes cadastral evidence and registry changes in the existing import transaction. The same registry advisory lock coordinates manual and XLSX confirmations. CPF identifies the shared person, and employer plus matrícula identifies each conventional relationship. Source pointers distinguish fields owned by the projection from registry data and manual confirmations. Dates and current status use effective evidence. Contract observations remain historical, and superseded or excluded evidence is filtered from the current observation. An automatically created relationship that loses its admission becomes inactive for payroll matching, with its history retained.
 
 The explicit cadastral backfill reads retained bytes through the existing queue. It has a distinct job kind so older workers cannot claim it. It skips payroll normalization and publication. Consultation and XLSX exports resolve current registry data through the same snapshot as before. The recovery does not rewrite remuneration events, normalized items or their reconciliation decisions.
+
+## Decision 010 — Platform identity and company authorization
+
+The Axum application resolves opaque PostgreSQL sessions before dispatching protected HTTP and Leptos requests. Authentication lives in the shared web platform. No financial or reconciliation module depends on it. Every protected resource also needs the applicable permission and company or shared-resource scope. The server uses company registration identities and employment relationships from PostgreSQL to check business scope. See [Identity rollout and permission inventory](multi-user-identity.md).
+
+Migration 0011 introduces accounts, role templates, company assignments, credential versions, expiring revocable sessions, short-lived token challenges, throttling and an append-only audit ledger. Registry and rubric previews use the authenticated user and session. Import drafts retain those two identities in the existing batch table. Processing still uses the established PostgreSQL queue.
+
+Do not open office access after this milestone. Administrator MFA, lease and record-version enforcement, publication-time grant checks and the full concurrent-user acceptance tests remain rollout gates.

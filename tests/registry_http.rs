@@ -1,5 +1,9 @@
 #![cfg(feature = "ssr")]
 
+#[path = "support/identity.rs"]
+#[allow(dead_code)]
+mod identity;
+
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
@@ -93,7 +97,9 @@ async fn upload(router: &Router, cookie: Option<&str>) -> (PendingReview, String
     assert_eq!(code, StatusCode::OK, "{value}");
     (
         serde_json::from_value(value).unwrap(),
-        new_cookie.or_else(|| cookie.map(str::to_owned)).unwrap(),
+        new_cookie
+            .or_else(|| cookie.map(str::to_owned))
+            .unwrap_or_else(|| identity::COOKIE.to_string()),
     )
 }
 async fn submit(
@@ -182,8 +188,11 @@ async fn registry_lifecycle_and_transaction_rollback() {
     std::fs::write(&target, &sample).unwrap();
     std::fs::write(directory.path().join("fictional.xlsx"), &sample).unwrap();
     std::os::unix::fs::symlink(target, directory.path().join("symlink.xlsx")).unwrap();
-    let router: Router =
-        platform_web::registry_http::routes(pool.clone(), Some(PathBuf::from(directory.path())));
+    identity::seed(&owner, true).await;
+    let router = identity::secured(
+        platform_web::registry_http::routes(pool.clone(), Some(PathBuf::from(directory.path()))),
+        pool.clone(),
+    );
     let (status, files, _) = send(
         &router,
         "GET",
@@ -228,12 +237,17 @@ async fn registry_lifecycle_and_transaction_rollback() {
     .await;
     assert_eq!(status, 200);
     let preview: PendingReview = serde_json::from_value(preview).unwrap();
-    let cookie = cookie.unwrap();
+    let cookie = cookie.unwrap_or_else(|| identity::COOKIE.to_string());
     assert!(!preview.review.ready);
     assert!(preview.review.legal_name.is_empty());
     assert_eq!(preview.review.rows[0].suggested, Status::Active);
     assert_eq!(sizes(&pool).await, (0, 0, 0, 0));
-    assert_eq!(commit(&router, &preview, None).await.0, 404);
+    assert_eq!(
+        commit(&router, &preview, Some(identity::OTHER_COOKIE))
+            .await
+            .0,
+        404
+    );
     assert_eq!(
         send(
             &router,

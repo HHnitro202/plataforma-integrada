@@ -1,5 +1,9 @@
 #![cfg(feature = "ssr")]
 
+#[path = "support/identity.rs"]
+#[allow(dead_code)]
+mod identity;
+
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -99,10 +103,12 @@ async fn stages_a_whole_batch_and_resolves_only_the_selected_declaration() {
     .execute(&owner)
     .await
     .unwrap();
+    identity::seed(&owner, false).await;
     let config = ingest_jobs::Config::from_env(None).unwrap();
     let app: Router = ingest_jobs::routes(runtime.clone(), Some(config.clone()))
         .merge(pending_http::routes(runtime.clone()))
         .merge(consultation_http::routes(runtime.clone()));
+    let app = identity::secured(app, runtime.clone());
     let payroll = synthetic::REMUNERATION
         .replace("<pay:ideEvento>", "<pay:ideEvento><pay:tpAmb>1</pay:tpAmb>")
         .replace(

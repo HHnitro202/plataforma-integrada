@@ -6,9 +6,14 @@ use leptos_router::{
     path, StaticSegment,
 };
 
-#[server]
+#[server(endpoint = "platform-status")]
 pub async fn platform_status() -> Result<platform_core::PlatformStatus, ServerFnError> {
-    crate::db::status()
+    use_context::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<crate::auth::Principal>().cloned())
+        .ok_or_else(|| ServerFnError::new("Sessão encerrada"))?
+        .dashboard(
+            crate::db::pool().map_err(|_| ServerFnError::new("Banco de dados indisponível"))?,
+        )
         .await
         .map_err(|_| ServerFnError::new("Banco de dados indisponível"))
 }
@@ -93,6 +98,7 @@ fn PlatformLayout() -> impl IntoView {
                         })
                     }}</span>
                     <span class="tag">"Ambiente de desenvolvimento"</span>
+                    <nav aria-label="Conta"><a href="/conta/sessoes" rel="external">"Minha conta"</a>" · "<a href="/ajuda" rel="external">"Ajuda"</a></nav>
                 </header>
                 <Show when=esocial_area>
                     <nav class="workspace-nav workspace-nav-esocial" aria-label="Área do eSocial">

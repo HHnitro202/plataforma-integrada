@@ -1,8 +1,10 @@
 use super::{batches, multipart, repository as db, worker, Config};
+use crate::auth::Principal;
 use crate::{
     esocial::LocalFiles,
     esocial_http::{local::LocalDirectory, loopback_browser_request},
 };
+use axum::Extension;
 use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{header, StatusCode},
@@ -110,8 +112,15 @@ async fn readiness(State(state): State<Arc<StateData>>) -> impl IntoResponse {
     )
 }
 
-async fn history(State(state): State<Arc<StateData>>) -> Result<impl IntoResponse, Problem> {
-    let rows = db::history(&state.pool).await?;
+async fn history(
+    State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
+) -> Result<impl IntoResponse, Problem> {
+    let scope = who
+        .scope(&state.pool, "imports.history")
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    let rows = db::history(&state.pool, who.user_id, &scope).await?;
     let store = state.config.as_ref().map(|config| config.store.clone());
     let (storage_ready, jobs) = tokio::task::spawn_blocking(move || {
         let store = store.filter(|store| store.check_access().is_ok());
@@ -194,6 +203,7 @@ struct LocalRequest {
 
 async fn queue_local(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(request): Json<LocalRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     let config = state.config.as_ref().ok_or_else(Problem::unavailable)?;
@@ -206,6 +216,7 @@ async fn queue_local(
     let id = Uuid::new_v4();
     if !db::reserve(
         &state.pool,
+        &who,
         id,
         Some(&request.id),
         config.max_bytes,
@@ -227,6 +238,11 @@ async fn upload(
         .uploads
         .try_acquire()
         .map_err(|_| Problem(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+    let who = request
+        .extensions()
+        .get::<Principal>()
+        .cloned()
+        .ok_or(Problem(StatusCode::UNAUTHORIZED, "access_required"))?;
     if let Some(value) = request.headers().get("x-esocial-upload-id") {
         let id = value
             .to_str()
@@ -234,7 +250,7 @@ async fn upload(
             .and_then(|value| Uuid::parse_str(value).ok())
             .ok_or_else(Problem::invalid)?;
         let boundary = multipart::boundary(request.headers(), config.max_bytes)?;
-        match batches::start_upload(&state.pool, id).await? {
+        match batches::start_upload(&state.pool, id, &who).await? {
             batches::Upload::Missing => {
                 return Err(Problem(StatusCode::CONFLICT, "batch_unavailable"))
             }
@@ -259,6 +275,7 @@ async fn upload(
     let id = Uuid::new_v4();
     if !db::reserve(
         &state.pool,
+        &who,
         id,
         None,
         config.max_bytes,
@@ -284,7 +301,7 @@ async fn upload(
     // On a connection error, commit may already have succeeded. Leave the file
     // in place and let the reaper check whether the reservation has a job.
     let pool = state.pool.clone();
-    if !tokio::spawn(async move { db::finish_upload(&pool, id, source).await })
+    if !tokio::spawn(async move { db::finish_upload(&pool, id, source, &who).await })
         .await
         .map_err(|_| Problem::unavailable())??
     {
@@ -331,6 +348,7 @@ fn eligible_name(name: &str) -> bool {
 
 async fn create_batch(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(selection): Json<Selection>,
 ) -> Result<impl IntoResponse, Problem> {
     let config = state.config.as_ref().ok_or_else(Problem::unavailable)?;
@@ -359,7 +377,7 @@ async fn create_batch(
             local_id: None,
         })
         .collect();
-    let batch = batches::create(&state.pool, files, config.retained_budget, false)
+    let batch = batches::create(&state.pool, &who, files, config.retained_budget, false)
         .await?
         .ok_or_else(Problem::quota)?;
     Ok((StatusCode::CREATED, Json(batch)))
@@ -372,6 +390,7 @@ struct LocalSelection {
 
 async fn create_local_batch(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(selection): Json<LocalSelection>,
 ) -> Result<impl IntoResponse, Problem> {
     let config = state.config.as_ref().ok_or_else(Problem::unavailable)?;
@@ -413,7 +432,7 @@ async fn create_local_batch(
             .collect::<Result<Vec<_>, Problem>>()
     })
     .await?;
-    let batch = batches::create(&state.pool, files, config.retained_budget, true)
+    let batch = batches::create(&state.pool, &who, files, config.retained_budget, true)
         .await?
         .ok_or_else(Problem::quota)?;
     Ok((StatusCode::ACCEPTED, Json(batch)))
@@ -421,10 +440,11 @@ async fn create_local_batch(
 
 async fn submit_batch(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Problem> {
     state.config.as_ref().ok_or_else(Problem::unavailable)?;
-    if batches::submit(&state.pool, id).await? {
+    if batches::submit(&state.pool, id, &who).await? {
         Ok(StatusCode::ACCEPTED)
     } else {
         Err(Problem(StatusCode::CONFLICT, "batch_incomplete"))
@@ -433,10 +453,11 @@ async fn submit_batch(
 
 async fn cancel_batch(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Problem> {
     let config = state.config.as_ref().ok_or_else(Problem::unavailable)?;
-    let files = batches::cancel(&state.pool, id)
+    let files = batches::cancel(&state.pool, id, &who)
         .await?
         .ok_or(Problem(StatusCode::CONFLICT, "batch_unavailable"))?;
     let store = config.store.clone();
@@ -456,11 +477,13 @@ async fn cancel_batch(
 
 async fn retry(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
     state.config.as_ref().ok_or_else(Problem::unavailable)?;
     let id = Uuid::parse_str(&id).map_err(|_| Problem::invalid())?;
-    if db::retry(&state.pool, id).await? {
+    check_job(&state, &who, id, "imports.submit", true).await?;
+    if db::retry(&state.pool, id, &who).await? {
         Ok(StatusCode::ACCEPTED)
     } else {
         Err(Problem(StatusCode::CONFLICT, "cannot_retry"))
@@ -469,9 +492,11 @@ async fn retry(
 
 async fn publication(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     let id = Uuid::parse_str(&id).map_err(|_| Problem::invalid())?;
+    check_job(&state, &who, id, "imports.history", false).await?;
     db::publication(&state.pool, id)
         .await?
         .map(Json)
@@ -480,25 +505,29 @@ async fn publication(
 
 async fn reprocess(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(parent): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    recover(&state, &parent, false).await
+    recover(&state, &who, &parent, false).await
 }
 
 async fn cadastral_backfill(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(parent): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    recover(&state, &parent, true).await
+    recover(&state, &who, &parent, true).await
 }
 
 async fn recover(
     state: &StateData,
+    who: &Principal,
     parent: &str,
     cadastral_only: bool,
 ) -> Result<impl IntoResponse, Problem> {
     let config = state.config.as_ref().ok_or_else(Problem::unavailable)?;
     let parent = Uuid::parse_str(parent).map_err(|_| Problem::invalid())?;
+    check_job(state, who, parent, "imports.replay", false).await?;
     let unavailable = || Problem(StatusCode::CONFLICT, "source_not_retained");
     let (object, size) = db::recovery_source(&state.pool, parent)
         .await?
@@ -514,7 +543,7 @@ async fn recover(
         return Err(unavailable());
     }
     let id = Uuid::new_v4();
-    if !db::reprocess(&state.pool, id, parent, object, cadastral_only).await? {
+    if !db::reprocess(&state.pool, id, parent, object, cadastral_only, who).await? {
         return Err(Problem(StatusCode::CONFLICT, "cannot_reprocess"));
     }
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"id":id}))))
@@ -548,4 +577,23 @@ impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         (self.0, Json(serde_json::json!({"code":self.1}))).into_response()
     }
+}
+
+async fn check_job(
+    state: &StateData,
+    who: &Principal,
+    id: Uuid,
+    permission: &str,
+    unpublished: bool,
+) -> Result<(), Problem> {
+    let scope = who
+        .scope(&state.pool, permission)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    if scope.is_empty()
+        || !db::job_access(&state.pool, id, who.user_id, &scope, unpublished).await?
+    {
+        return Err(Problem(StatusCode::FORBIDDEN, "job_access_denied"));
+    }
+    Ok(())
 }

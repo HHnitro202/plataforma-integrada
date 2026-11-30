@@ -1,3 +1,4 @@
+use crate::auth::{audit_change, Principal};
 use module_esocial::{
     import_model::{ImportSummary, Publication},
     ingestion::{Progress, SourceDocument},
@@ -14,6 +15,7 @@ const CADASTRAL_BACKFILL_KIND: &str = "esocial.cadastral-backfill";
 
 pub async fn reserve(
     pool: &PgPool,
+    who: &Principal,
     id: Uuid,
     local: Option<&str>,
     size: u64,
@@ -34,20 +36,48 @@ pub async fn reserve(
     }
     sqlx::query("INSERT INTO esocial.archive_imports(id,source,local_id,reserved_bytes,state) VALUES($1,$2,$3,$4,'receiving')")
         .bind(id).bind(if local.is_some() {"local"} else {"upload"}).bind(local).bind(size as i64).execute(&mut *tx).await?;
-    if local.is_some() {
-        enqueue(&mut tx, id, None).await?;
+    if local.is_some() && enqueue(&mut tx, id, None).await? {
+        audit_enqueue(&mut tx, who, id, "submit_local_import").await?;
     }
     tx.commit().await?;
     Ok(true)
 }
 
-pub async fn finish_upload(pool: &PgPool, id: Uuid, source: (i64, String)) -> Result<bool> {
+pub async fn finish_upload(
+    pool: &PgPool,
+    id: Uuid,
+    source: (i64, String),
+    who: &Principal,
+) -> Result<bool> {
     let mut tx = pool.begin().await?;
     let queued = enqueue(&mut tx, id, Some(source)).await?;
     if queued {
+        audit_enqueue(&mut tx, who, id, "submit_upload").await?;
         tx.commit().await?;
     }
     Ok(queued)
+}
+
+async fn audit_enqueue(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    who: &Principal,
+    id: Uuid,
+    action: &str,
+) -> Result<()> {
+    let job = sqlx::query_scalar("SELECT job_id FROM esocial.archive_imports WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    audit_change(
+        tx,
+        who,
+        action,
+        "archive_import",
+        Some(id.to_string()),
+        None,
+        job,
+    )
+    .await
 }
 
 pub(super) async fn enqueue(
@@ -295,7 +325,7 @@ pub async fn fail(conn: &mut PgConnection, job: &Job, code: &str, retry: bool) -
     tx.commit().await
 }
 
-pub async fn retry(pool: &PgPool, id: Uuid) -> Result<bool> {
+pub async fn retry(pool: &PgPool, id: Uuid, who: &Principal) -> Result<bool> {
     let mut tx = pool.begin().await?;
     let job: Option<i64> = sqlx::query_scalar(
         "UPDATE esocial.archive_imports SET state='queued',
@@ -312,11 +342,25 @@ pub async fn retry(pool: &PgPool, id: Uuid) -> Result<bool> {
         .bind(job)
         .execute(&mut *tx)
         .await?;
+    audit_change(
+        &mut tx,
+        who,
+        "retry_import",
+        "archive_import",
+        Some(id.to_string()),
+        None,
+        Some(job),
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
 
-pub async fn history(pool: &PgPool) -> Result<Vec<(Json<ImportSummary>, Option<Uuid>)>> {
+pub async fn history(
+    pool: &PgPool,
+    user: Uuid,
+    scope: &[i64],
+) -> Result<Vec<(Json<ImportSummary>, Option<Uuid>)>> {
     sqlx::query_as(
         "SELECT jsonb_build_object(
         'id',id, 'source',source, 'state',state, 'source_bytes',source_bytes,
@@ -332,8 +376,14 @@ pub async fn history(pool: &PgPool) -> Result<Vec<(Json<ImportSummary>, Option<U
         'retained',false, 'cadastral_only',cadastral_only,'cadastral',cadastral_summary),
         CASE WHEN state IN ('completed','failed') AND source_hash IS NOT NULL
             THEN coalesce(retained_source_id,id) END
-        FROM esocial.archive_imports ORDER BY created_at DESC,id DESC LIMIT 100",
+        FROM esocial.archive_imports i WHERE
+           (i.state <> 'completed' AND EXISTS (SELECT FROM esocial.import_batches b WHERE b.id=i.batch_id AND b.owner_user=$1))
+        OR (i.state='completed' AND EXISTS (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id)
+             AND NOT EXISTS (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id
+                 AND (v.company_id IS NULL OR NOT(v.company_id=ANY($2)))))
+        ORDER BY created_at DESC,id DESC LIMIT 100",
     )
+    .bind(user).bind(scope)
     .fetch_all(pool)
     .await
 }
@@ -387,6 +437,7 @@ pub async fn reprocess(
     parent: Uuid,
     expected: Uuid,
     cadastral_only: bool,
+    who: &Principal,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
     let inserted = sqlx::query("INSERT INTO esocial.archive_imports
@@ -413,6 +464,35 @@ pub async fn reprocess(
         .bind(job)
         .execute(&mut *tx)
         .await?;
+    audit_change(
+        &mut tx,
+        who,
+        if cadastral_only {
+            "cadastral_backfill"
+        } else {
+            "reprocess_import"
+        },
+        "archive_import",
+        Some(id.to_string()),
+        None,
+        Some(job),
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+pub async fn job_access(
+    pool: &PgPool,
+    id: Uuid,
+    user: Uuid,
+    scope: &[i64],
+    unpublished: bool,
+) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT FROM esocial.archive_imports i WHERE i.id=$1 AND (
+        ($4 AND i.state<>'completed' AND EXISTS(SELECT FROM esocial.import_batches b WHERE b.id=i.batch_id AND b.owner_user=$2))
+        OR (i.state='completed' AND EXISTS(SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id)
+        AND NOT EXISTS(SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id
+            AND (v.company_id IS NULL OR NOT(v.company_id=ANY($3)))))))")
+        .bind(id).bind(user).bind(scope).bind(unpublished).fetch_one(pool).await
 }

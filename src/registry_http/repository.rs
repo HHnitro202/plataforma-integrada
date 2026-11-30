@@ -1,3 +1,4 @@
+use crate::auth::{self, Principal};
 use chrono::NaiveDate;
 use module_esocial::{
     model::Decimal,
@@ -47,11 +48,12 @@ pub async fn companies(
     conn: &mut PgConnection,
     search: &str,
     id: Option<i64>,
+    scope: Option<&[i64]>,
 ) -> Result<Vec<Company>> {
     let rows = sqlx::query_as::<_, CompanyRow>(
         "SELECT c.id,c.legal_name,i.kind,i.number FROM core.companies c
          LEFT JOIN core.company_identifiers i ON i.company_id=c.id
-         WHERE ($1::bigint IS NULL OR c.id=$1) AND
+         WHERE ($4::bigint[] IS NULL OR c.id=ANY($4)) AND ($1::bigint IS NULL OR c.id=$1) AND
          ($2='' OR strpos(lower(c.legal_name),lower($2))>0 OR strpos(i.number,$3)>0 OR EXISTS
           (SELECT 1 FROM core.establishments e WHERE e.company_id=c.id AND strpos(e.number,$3)>0))
          ORDER BY c.legal_name,c.id LIMIT 100",
@@ -59,6 +61,7 @@ pub async fn companies(
     .bind(id)
     .bind(search)
     .bind(identifier_search_key(search))
+    .bind(scope)
     .fetch_all(&mut *conn)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
@@ -213,7 +216,11 @@ pub async fn ensure_establishment(
     .await?)
 }
 
-pub async fn save_company(pool: &PgPool, edit: CompanyEdit) -> Result<Company> {
+pub async fn save_company(pool: &PgPool, who: &Principal, edit: CompanyEdit) -> Result<Company> {
+    match edit.id {
+        Some(id) => who.company(pool, "registry.write", id).await?,
+        None => who.global(pool, "companies.create").await?,
+    }
     let mut tx = begin(pool).await?;
     let id = match edit.id {
         Some(id) => {
@@ -260,10 +267,20 @@ pub async fn save_company(pool: &PgPool, edit: CompanyEdit) -> Result<Company> {
             .execute(&mut *tx)
             .await?;
     }
-    let company = companies(&mut tx, "", Some(id))
+    let company = companies(&mut tx, "", Some(id), None)
         .await?
         .pop()
         .ok_or(Problem::missing("Empresa não encontrada."))?;
+    auth::audit_change(
+        &mut tx,
+        who,
+        "save_company",
+        "company",
+        Some(id.to_string()),
+        Some(id),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(company)
 }
@@ -392,6 +409,7 @@ pub async fn workers(
     company: Option<i64>,
     status: Option<Status>,
     id: Option<i64>,
+    scope: Option<&[i64]>,
 ) -> Result<Vec<WorkerRecord>> {
     let rows = sqlx::query_as::<_, WorkerRow>(
         "SELECT r.id,c.id AS company_id,c.legal_name AS company_name,p.id AS person_id,p.cpf,p.name,p.birth_date,
@@ -403,9 +421,9 @@ pub async fn workers(
          LEFT JOIN esocial.current_contract_observation o ON o.relationship_id=r.id
          WHERE ($1::bigint IS NULL OR c.id=$1) AND ($2::text IS NULL OR coalesce(s.status,'undefined')=$2)
            AND ($3='' OR strpos(lower(p.name),lower($3))>0 OR strpos(p.cpf,$5)>0 OR strpos(lower(r.matricula),lower($3))>0)
-           AND ($4::bigint IS NULL OR r.id=$4)
+           AND ($4::bigint IS NULL OR r.id=$4) AND ($6::bigint[] IS NULL OR c.id=ANY($6))
          ORDER BY p.name NULLS LAST,p.cpf,c.legal_name,r.matricula LIMIT 100")
-        .bind(company).bind(status.map(Status::key)).bind(search).bind(id).bind(identifier_search_key(search)).fetch_all(conn).await?;
+        .bind(company).bind(status.map(Status::key)).bind(search).bind(id).bind(identifier_search_key(search)).bind(scope).fetch_all(conn).await?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -492,6 +510,7 @@ struct Change<'a> {
     status: Option<Status>,
     import: Option<Uuid>,
     evidence: ConfirmedFields,
+    edit_identity: bool,
 }
 
 async fn write_worker(conn: &mut PgConnection, change: Change<'_>) -> Result<i64> {
@@ -504,12 +523,15 @@ async fn write_worker(conn: &mut PgConnection, change: Change<'_>) -> Result<i64
         status,
         import,
         evidence,
+        edit_identity,
     } = change;
     let manual = import.is_none();
     let identity_confirmed = manual || evidence.person;
     let relationship_confirmed = manual || evidence.relationship;
     let person_id = if let Some(id) = person {
-        if manual && relationship.is_some() {
+        if !edit_identity {
+            // The company relationship may change independently of shared person identity.
+        } else if manual && relationship.is_some() {
             sqlx::query(
                 "UPDATE core.people SET cpf=$2,name=$3,birth_date=$4,manually_confirmed=true,
                    cadastral_name_event=NULL,cadastral_birth_event=NULL WHERE id=$1",
@@ -633,6 +655,7 @@ pub async fn apply_rows(
                 status: input.status,
                 import: Some(import),
                 evidence: *evidence,
+                edit_identity: true,
             },
         )
         .await?;
@@ -653,7 +676,9 @@ pub async fn apply_rows(
     Ok(())
 }
 
-pub async fn save_worker(pool: &PgPool, edit: WorkerEdit) -> Result<WorkerRecord> {
+pub async fn save_worker(pool: &PgPool, who: &Principal, edit: WorkerEdit) -> Result<WorkerRecord> {
+    who.company(pool, "registry.write", edit.company_id).await?;
+    let edit_identity = who.has_global(pool, "people.identity").await?;
     let worker = validate(&edit.input).map_err(|issues| {
         Problem::input_owned(
             issues
@@ -671,6 +696,23 @@ pub async fn save_worker(pool: &PgPool, edit: WorkerEdit) -> Result<WorkerRecord
     }
     let site = optional_site(&mut tx, edit.company_id, &worker).await?;
     let registered_person = person(&mut tx, &worker.cpf).await?;
+    if !edit_identity && edit.relationship_id.is_none() {
+        if let Some(person) = &registered_person {
+            let linked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM esocial.employment_relationships
+                WHERE person_id=$1 AND company_id=$2)",
+            )
+            .bind(person.id)
+            .bind(edit.company_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !linked {
+                return Err(Problem::conflict(
+                    "A identidade precisa ser revisada por uma pessoa autorizada.",
+                ));
+            }
+        }
+    }
     if edit.relationship_id.is_none()
         && registered_person.as_ref().is_some_and(|record| {
             matches!((&record.name, &worker.name), (Some(a), Some(b)) if a != b)
@@ -679,7 +721,7 @@ pub async fn save_worker(pool: &PgPool, edit: WorkerEdit) -> Result<WorkerRecord
     {
         return Err(Problem::conflict("O CPF já está cadastrado com outros dados. Corrija a pessoa no vínculo existente antes de adicionar outro."));
     }
-    let existing_person = registered_person.map(|person| person.id);
+    let existing_person = registered_person.as_ref().map(|person| person.id);
     let person = if let Some(id) = edit.relationship_id {
         let owner: Option<(i64, Option<String>)> = sqlx::query_as(
             "SELECT person_id,matricula FROM esocial.employment_relationships WHERE id=$1 AND company_id=$2",
@@ -697,6 +739,9 @@ pub async fn save_worker(pool: &PgPool, edit: WorkerEdit) -> Result<WorkerRecord
         }
         if existing_person.is_some_and(|p| p != owner) {
             return Err(Problem::conflict("O CPF pertence a outra pessoa."));
+        }
+        if !edit_identity && existing_person != Some(owner) {
+            return Err(auth::Error::Denied.into());
         }
         Some(owner)
     } else {
@@ -720,13 +765,24 @@ pub async fn save_worker(pool: &PgPool, edit: WorkerEdit) -> Result<WorkerRecord
             status: edit.input.status,
             import: None,
             evidence: ConfirmedFields::default(),
+            edit_identity,
         },
     )
     .await?;
-    let record = workers(&mut tx, "", None, None, Some(id))
+    let record = workers(&mut tx, "", None, None, Some(id), None)
         .await?
         .pop()
         .ok_or(Problem::missing("Vínculo não encontrado."))?;
+    auth::audit_change(
+        &mut tx,
+        who,
+        "save_relationship",
+        "relationship",
+        Some(id.to_string()),
+        Some(edit.company_id),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(record)
 }
@@ -754,7 +810,8 @@ fn person_record(row: PersonRow) -> Person {
     }
 }
 
-pub async fn save_person(pool: &PgPool, edit: PersonEdit) -> Result<Person> {
+pub async fn save_person(pool: &PgPool, who: &Principal, edit: PersonEdit) -> Result<Person> {
+    who.global(pool, "people.identity").await?;
     let cpf = IdentifierKind::Cpf
         .normalize(&edit.cpf)
         .ok_or(Problem::input("Informe um CPF válido."))?;
@@ -805,6 +862,16 @@ pub async fn save_person(pool: &PgPool, edit: PersonEdit) -> Result<Person> {
         .fetch_one(&mut *tx)
         .await?
     };
+    auth::audit_change(
+        &mut tx,
+        who,
+        "save_person",
+        "person",
+        Some(row.id.to_string()),
+        None,
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(person_record(row))
 }

@@ -1,0 +1,372 @@
+use super::{audit_change, audit_denial, crypto, session, Error, Principal, Result, Service};
+use axum::{
+    extract::{DefaultBodyLimit, Extension, State},
+    http::HeaderMap,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Form, Router,
+};
+use serde::Deserialize;
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+mod administration;
+mod pages;
+pub use administration::provision;
+pub(super) use pages::denied_page;
+
+pub fn routes<S: Clone + Send + Sync + 'static>(service: Service) -> Router<S> {
+    Router::new()
+        .route("/entrar", get(pages::login).post(login))
+        .route("/sair", post(logout))
+        .route("/ativar-conta", get(pages::activation).post(activate))
+        .route("/conta/senha", get(pages::password).post(change_password))
+        .route("/conta/sessoes", get(pages::sessions).post(revoke_session))
+        .route(
+            "/administracao/usuarios",
+            get(pages::users).post(administration::admin),
+        )
+        .route("/administracao/auditoria", get(pages::audit))
+        .route("/ajuda", get(pages::help))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .with_state(service)
+}
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub request: Uuid,
+    pub source: std::net::IpAddr,
+}
+
+fn normalized(login: &str) -> Option<String> {
+    let login = login.trim().to_ascii_lowercase();
+    let mut bytes = login.bytes();
+    ((3..=128).contains(&login.len())
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b)))
+    .then_some(login)
+}
+
+async fn limit(pool: &PgPool, action: &str, account: &str, source: std::net::IpAddr) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())/60)::bigint")
+            .fetch_one(&mut *tx)
+            .await?;
+    let buckets = [
+        (format!("{action}:global"), 60),
+        (format!("{action}:source:{source}"), 25),
+        (
+            format!("{action}:account:{account}"),
+            if action == "activation" { 25 } else { 8 },
+        ),
+    ];
+    let mut allowed = true;
+    for (key, cap) in buckets {
+        let count: Option<i32> = sqlx::query_scalar(
+            "INSERT INTO auth.rate_limits(bucket,window_start,attempts) VALUES($1,$2,1)
+           ON CONFLICT(bucket,window_start) DO UPDATE SET attempts=auth.rate_limits.attempts+1
+           WHERE auth.rate_limits.attempts<$3 RETURNING attempts",
+        )
+        .bind(crypto::digest(&key))
+        .bind(now)
+        .bind(cap)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if count.is_none() {
+            allowed = false;
+            break;
+        }
+    }
+    sqlx::query("DELETE FROM auth.rate_limits WHERE window_start<$1")
+        .bind(now - 20)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    allowed.then_some(()).ok_or(Error::Busy)
+}
+
+#[derive(Deserialize)]
+struct Login {
+    login: String,
+    password: String,
+    csrf: String,
+}
+
+async fn login(
+    State(service): State<Service>,
+    Extension(entry): Extension<Entry>,
+    old: Option<Extension<Principal>>,
+    headers: HeaderMap,
+    Form(form): Form<Login>,
+) -> Result<Response> {
+    pages::check_entry(&headers, &form.csrf)?;
+    let login = normalized(&form.login).unwrap_or_default();
+    limit(&service.pool, "login", &login, entry.source).await?;
+    let account: Option<(Uuid, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id,credential_version,password_phc FROM auth.users WHERE login=$1 AND disabled_at IS NULL"
+    ).bind(&login).fetch_optional(&service.pool).await?;
+    // Valid PHC encoding with a dummy output. The real and absent-account paths both verify.
+    const DUMMY: &str = "$argon2id$v=19$m=19456,t=2,p=1$cGxhdGZvcm0tZHVtbXk$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let phc = account
+        .as_ref()
+        .and_then(|(_, _, hash)| hash.clone())
+        .unwrap_or_else(|| DUMMY.into());
+    let verified = crypto::verify(service.slots.clone(), form.password, phc).await?;
+    let Some((user, version, Some(_))) = account.filter(|_| verified) else {
+        audit_denial(&service.pool, None, entry.request, "login", "failure").await;
+        return Ok(pages::login_failed(&form.csrf));
+    };
+    let mut tx = service.pool.begin().await?;
+    let active: Option<Uuid> = sqlx::query_scalar("SELECT id FROM auth.users WHERE id=$1 AND credential_version=$2 AND disabled_at IS NULL FOR UPDATE")
+        .bind(user).bind(version).fetch_optional(&mut *tx).await?;
+    if active.is_none() {
+        return Err(Error::Authentication);
+    }
+    let mut response = Redirect::to("/").into_response();
+    if let Some(Extension(who)) = old {
+        sqlx::query("UPDATE auth.sessions SET revoked_at=clock_timestamp() WHERE id=$1 AND revoked_at IS NULL")
+            .bind(who.session_id).execute(&mut *tx).await?;
+    }
+    let session_id =
+        session::issue(&service, &mut tx, user, version, response.headers_mut()).await?;
+    let who = Principal {
+        user_id: user,
+        session_id,
+        login,
+        csrf_digest: Vec::new(),
+        request_id: entry.request,
+    };
+    audit_change(&mut tx, &who, "login", "session", None, None, None).await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+async fn logout(
+    State(service): State<Service>,
+    Extension(who): Extension<Principal>,
+) -> Result<Response> {
+    let mut tx = service.pool.begin().await?;
+    revoke(&mut tx, who.user_id, Some(who.session_id)).await?;
+    audit_change(&mut tx, &who, "logout", "session", None, None, None).await?;
+    tx.commit().await?;
+    let mut response = Redirect::to("/entrar").into_response();
+    session::set_cookie(response.headers_mut(), session::COOKIE, "", 0, false)?;
+    session::set_cookie(response.headers_mut(), session::CSRF, "", 0, true)?;
+    Ok(response)
+}
+
+async fn revoke(tx: &mut Transaction<'_, Postgres>, user: Uuid, id: Option<Uuid>) -> Result<()> {
+    sqlx::query(
+        "UPDATE auth.sessions SET revoked_at=clock_timestamp() WHERE user_id=$1
+         AND ($2::uuid IS NULL OR id=$2) AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PasswordChange {
+    current: String,
+    password: String,
+}
+
+async fn change_password(
+    State(service): State<Service>,
+    Extension(who): Extension<Principal>,
+    Extension(entry): Extension<Entry>,
+    Form(form): Form<PasswordChange>,
+) -> Result<Response> {
+    limit(
+        &service.pool,
+        "password",
+        &who.user_id.to_string(),
+        entry.source,
+    )
+    .await?;
+    let (version, phc): (i64, String) = sqlx::query_as("SELECT credential_version,password_phc FROM auth.users WHERE id=$1 AND disabled_at IS NULL")
+        .bind(who.user_id).fetch_optional(&service.pool).await?.ok_or(Error::Authentication)?;
+    if !crypto::verify(service.slots.clone(), form.current, phc).await? {
+        audit_denial(
+            &service.pool,
+            Some(&who),
+            who.request_id,
+            "change_password",
+            "failure",
+        )
+        .await;
+        return Err(Error::Authentication);
+    }
+    let hash = crypto::new_hash(service.slots.clone(), form.password).await?;
+    let mut tx = service.pool.begin().await?;
+    let updated: Option<i64> = sqlx::query_scalar(
+        "UPDATE auth.users SET password_phc=$3,credential_version=credential_version+1
+      WHERE id=$1 AND credential_version=$2 AND disabled_at IS NULL RETURNING credential_version",
+    )
+    .bind(who.user_id)
+    .bind(version)
+    .bind(hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let version = updated.ok_or(Error::Authentication)?;
+    revoke(&mut tx, who.user_id, None).await?;
+    invalidate_challenges(&mut tx, who.user_id).await?;
+    let mut response = Redirect::to("/conta/sessoes").into_response();
+    session::issue(
+        &service,
+        &mut tx,
+        who.user_id,
+        version,
+        response.headers_mut(),
+    )
+    .await?;
+    audit_change(
+        &mut tx,
+        &who,
+        "change_password",
+        "user",
+        Some(who.user_id.to_string()),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct Activation {
+    token: String,
+    password: String,
+    csrf: String,
+}
+
+async fn activate(
+    State(service): State<Service>,
+    Extension(entry): Extension<Entry>,
+    headers: HeaderMap,
+    Form(form): Form<Activation>,
+) -> Result<Response> {
+    pages::check_entry(&headers, &form.csrf)?;
+    limit(&service.pool, "activation", "", entry.source).await?;
+    if !crypto::canonical_token(&form.token) {
+        return Err(Error::Authentication);
+    }
+    let digest = crypto::digest(&form.token);
+    let user: Uuid = sqlx::query_scalar(
+        "SELECT user_id FROM auth.challenges WHERE digest=$1
+        AND consumed_at IS NULL AND expires_at>clock_timestamp()",
+    )
+    .bind(&digest)
+    .fetch_optional(&service.pool)
+    .await?
+    .ok_or(Error::Authentication)?;
+    let hash = crypto::new_hash(service.slots.clone(), form.password).await?;
+    let mut tx = service.pool.begin().await?;
+    let locked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM auth.users WHERE id=$1 AND disabled_at IS NULL FOR UPDATE",
+    )
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked.is_none() {
+        return Err(Error::Authentication);
+    }
+    let purpose: String = sqlx::query_scalar(
+        "UPDATE auth.challenges SET consumed_at=clock_timestamp()
+      WHERE digest=$1 AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING purpose",
+    )
+    .bind(digest)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Authentication)?;
+    sqlx::query(
+        "UPDATE auth.users SET password_phc=$2,credential_version=credential_version+1 WHERE id=$1",
+    )
+    .bind(user)
+    .bind(hash)
+    .execute(&mut *tx)
+    .await?;
+    invalidate_challenges(&mut tx, user).await?;
+    revoke(&mut tx, user, None).await?;
+    let actor = Principal {
+        user_id: user,
+        session_id: Uuid::nil(),
+        login: String::new(),
+        csrf_digest: Vec::new(),
+        request_id: entry.request,
+    };
+    audit_change(
+        &mut tx,
+        &actor,
+        if purpose == "enroll" {
+            "enroll"
+        } else {
+            "reset_password"
+        },
+        "user",
+        Some(user.to_string()),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to("/entrar").into_response())
+}
+
+async fn invalidate_challenges(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> Result<()> {
+    sqlx::query("UPDATE auth.challenges SET consumed_at=clock_timestamp() WHERE user_id=$1 AND consumed_at IS NULL")
+        .bind(user).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn challenge(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    purpose: &str,
+) -> Result<String> {
+    invalidate_challenges(tx, user).await?;
+    let secret = crypto::token()?;
+    sqlx::query(
+        "INSERT INTO auth.challenges(digest,user_id,purpose,expires_at)
+        VALUES($1,$2,$3,clock_timestamp()+interval '30 minutes')",
+    )
+    .bind(crypto::digest(&secret))
+    .bind(user)
+    .bind(purpose)
+    .execute(&mut **tx)
+    .await?;
+    Ok(secret)
+}
+
+#[derive(Deserialize)]
+struct Revocation {
+    session: String,
+}
+async fn revoke_session(
+    State(service): State<Service>,
+    Extension(who): Extension<Principal>,
+    Form(input): Form<Revocation>,
+) -> Result<Response> {
+    let session = (input.session != "all")
+        .then(|| Uuid::parse_str(&input.session))
+        .transpose()
+        .map_err(|_| Error::Input)?;
+    let mut tx = service.pool.begin().await?;
+    revoke(&mut tx, who.user_id, session).await?;
+    audit_change(
+        &mut tx,
+        &who,
+        "revoke_session",
+        "session",
+        session.map(|id| id.to_string()),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to("/conta/sessoes").into_response())
+}

@@ -397,3 +397,7 @@ For SQL integration checks, point `CONSULTATION_TEST_URL` and `CONSULTATION_TEST
 cargo test -p module-esocial --features registry-xlsx --locked
 cargo test -p platform-web --features ssr --locked --test consultation_http -- --ignored
 ```
+
+## Identity feature branch
+
+This worktree requires the loopback HTTPS proxy described in [Identity setup](docs/multi-user-identity.md). Start the app and existing development worker with `cargo leptos watch` after configuring the proxy proof and migrating an isolated database. Open the configured HTTPS origin. Keep office access restricted while later multi-user rollout gates remain open.

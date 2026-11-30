@@ -1,5 +1,9 @@
 #![cfg(feature = "ssr")]
 
+#[path = "support/identity.rs"]
+#[allow(dead_code)]
+mod identity;
+
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -165,7 +169,11 @@ async fn reports_use_published_company_data_without_source_files() {
         .await;
     }
 
-    let app: Router = platform_web::consultation_http::routes(runtime.clone());
+    identity::seed(&owner, false).await;
+    let app = identity::secured(
+        platform_web::consultation_http::routes(runtime.clone()),
+        runtime.clone(),
+    );
     let (status, periods) = call(
         &app,
         &format!("{PATH}/competencias"),

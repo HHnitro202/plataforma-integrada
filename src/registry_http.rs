@@ -1,10 +1,12 @@
+use crate::auth::{self, Principal};
+use axum::Extension;
 mod repository;
 pub(crate) use repository::WRITE_LOCK as REGISTRY_WRITE_LOCK;
 mod review;
 
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Multipart, Path, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -35,7 +37,6 @@ use crate::{
 };
 const MAX_PREVIEWS: usize = 8;
 const TTL: Duration = Duration::from_secs(20 * 60);
-const COOKIE: &str = "registry_session";
 type Result<T> = std::result::Result<T, Problem>;
 type PendingCell = Arc<AsyncMutex<Option<Pending>>>;
 
@@ -43,7 +44,7 @@ struct StateData {
     pool: PgPool,
     directory: Option<PathBuf>,
     slots: Arc<Semaphore>,
-    previews: Mutex<HashMap<Uuid, (Uuid, Instant, PendingCell)>>,
+    previews: Mutex<HashMap<Uuid, ((Uuid, Uuid), Instant, PendingCell)>>,
 }
 
 struct Pending {
@@ -63,7 +64,7 @@ impl StateData {
             .retain(|_, (_, end, _)| *end > Instant::now());
     }
 
-    fn pending(&self, owner: Uuid, id: Uuid) -> Result<PendingCell> {
+    fn pending(&self, owner: (Uuid, Uuid), id: Uuid) -> Result<PendingCell> {
         self.cleanup();
         self.previews
             .lock()
@@ -136,17 +137,21 @@ struct Search {
 
 async fn list_companies(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(query): Json<Search>,
 ) -> Result<impl IntoResponse> {
+    let scope = who.scope(&state.pool, "registry.read").await?;
     let mut conn = state.pool.acquire().await?;
     Ok(Json(
-        repository::companies(&mut conn, query.text.trim(), None).await?,
+        repository::companies(&mut conn, query.text.trim(), None, Some(&scope)).await?,
     ))
 }
 async fn list_workers(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(query): Json<Search>,
 ) -> Result<impl IntoResponse> {
+    let scope = who.scope(&state.pool, "registry.read").await?;
     let mut conn = state.pool.acquire().await?;
     Ok(Json(
         repository::workers(
@@ -155,28 +160,37 @@ async fn list_workers(
             query.company_id,
             query.status,
             None,
+            Some(&scope),
         )
         .await?,
     ))
 }
 async fn save_company(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(edit): Json<CompanyEdit>,
 ) -> Result<impl IntoResponse> {
-    Ok(Json(repository::save_company(&state.pool, edit).await?))
+    Ok(Json(
+        repository::save_company(&state.pool, &who, edit).await?,
+    ))
 }
 async fn save_worker(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(edit): Json<WorkerEdit>,
 ) -> Result<impl IntoResponse> {
-    Ok(Json(repository::save_worker(&state.pool, edit).await?))
+    Ok(Json(
+        repository::save_worker(&state.pool, &who, edit).await?,
+    ))
 }
 
 async fn list_people(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(query): Json<Search>,
 ) -> Result<impl IntoResponse> {
     let mut conn = state.pool.acquire().await?;
+    who.global(&state.pool, "people.identity").await?;
     Ok(Json(
         repository::unlinked_people(&mut conn, query.text.trim()).await?,
     ))
@@ -184,9 +198,12 @@ async fn list_people(
 
 async fn save_person(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Json(edit): Json<PersonEdit>,
 ) -> Result<impl IntoResponse> {
-    Ok(Json(repository::save_person(&state.pool, edit).await?))
+    Ok(Json(
+        repository::save_person(&state.pool, &who, edit).await?,
+    ))
 }
 
 async fn local_files(State(state): State<Arc<StateData>>) -> Result<Json<LocalFiles>> {
@@ -251,11 +268,10 @@ fn multipart_problem(error: axum::extract::multipart::MultipartError) -> Problem
 
 async fn upload(
     State(state): State<Arc<StateData>>,
-    headers: HeaderMap,
+    Extension(who): Extension<Principal>,
     multipart: Multipart,
 ) -> Result<Response> {
-    let (owner, new_session) =
-        session(&headers).map_or_else(|| (Uuid::new_v4(), true), |id| (id, false));
+    let owner = who.owner();
     state.cleanup();
     if state.previews.lock().unwrap().len() >= MAX_PREVIEWS {
         return Err(Problem::busy());
@@ -303,6 +319,12 @@ async fn upload(
     let id = Uuid::new_v4();
     let draft = Draft::from_workbook(rows, hash.clone());
     let plan = review::plan(&mut *state.pool.acquire().await?, &draft).await?;
+    who.global(&state.pool, "people.identity").await?;
+    review::check_scope(
+        &plan.review,
+        &who.scope(&state.pool, "registry.write").await?,
+        who.has_global(&state.pool, "companies.create").await?,
+    )?;
     let expires = Instant::now() + TTL;
     let pending = Pending {
         draft,
@@ -322,35 +344,14 @@ async fn upload(
             (owner, expires, Arc::new(AsyncMutex::new(Some(pending)))),
         );
     }
-    let mut response = Json(PendingReview {
+    Ok(Json(PendingReview {
         id: id.to_string(),
         revision: 1,
         review: plan.review,
     })
-    .into_response();
-    if new_session {
-        let value = HeaderValue::from_str(&format!(
-            "{COOKIE}={owner}; Path=/api/registry; HttpOnly; SameSite=Strict"
-        ))
-        .map_err(|_| Problem::internal())?;
-        response.headers_mut().insert(header::SET_COOKIE, value);
-    }
-    Ok(response)
+    .into_response())
 }
 
-fn session(headers: &HeaderMap) -> Option<Uuid> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .find_map(|part| part.trim().strip_prefix("registry_session=")?.parse().ok())
-}
-fn owner(headers: &HeaderMap) -> Result<Uuid> {
-    session(headers).ok_or(Problem::missing(
-        "A revisão expirou ou pertence a outra sessão.",
-    ))
-}
 fn preview_id(id: &str) -> Result<Uuid> {
     id.parse()
         .map_err(|_| Problem::missing("Revisão não encontrada."))
@@ -373,20 +374,26 @@ fn revision(pending: &Pending, revision: u64) -> Result<()> {
 
 async fn update(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     body: std::result::Result<Json<ReviewEdit>, JsonRejection>,
 ) -> Result<Json<PendingReview>> {
     let edit = body
         .map_err(|_| Problem::input("Dados da revisão inválidos."))?
         .0;
     let id = preview_id(&id)?;
-    let entry = state.pending(owner(&headers)?, id)?;
+    let entry = state.pending(who.owner(), id)?;
     let mut entry = entry.lock().await;
     let pending = current(&mut entry)?;
     revision(pending, edit.revision)?;
     let draft = pending.draft.edit(edit)?;
     let plan = review::plan(&mut *state.pool.acquire().await?, &draft).await?;
+    who.global(&state.pool, "people.identity").await?;
+    review::check_scope(
+        &plan.review,
+        &who.scope(&state.pool, "registry.write").await?,
+        who.has_global(&state.pool, "companies.create").await?,
+    )?;
     pending.draft = draft;
     pending.fingerprint = plan.fingerprint;
     pending.revision += 1;
@@ -404,17 +411,18 @@ struct Revision {
 
 async fn confirm(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(version): Json<Revision>,
 ) -> Result<impl IntoResponse> {
     let id = preview_id(&id)?;
-    let entry = state.pending(owner(&headers)?, id)?;
+    let entry = state.pending(who.owner(), id)?;
     let mut entry = entry.lock().await;
     let pending = current(&mut entry)?;
     revision(pending, version.revision)?;
     let counts = review::confirm(
         &state.pool,
+        &who,
         &pending.draft,
         &pending.fingerprint,
         id,
@@ -429,23 +437,42 @@ async fn confirm(
 
 async fn cancel(
     State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Result<StatusCode> {
     let id = preview_id(&id)?;
-    let entry = state.pending(owner(&headers)?, id)?;
+    let entry = state.pending(who.owner(), id)?;
     let mut entry = entry.lock().await;
     let pending = current(&mut entry)?;
+    let plan = review::plan(&mut *state.pool.acquire().await?, &pending.draft).await?;
+    who.global(&state.pool, "people.identity").await?;
+    review::check_scope(
+        &plan.review,
+        &who.scope(&state.pool, "registry.write").await?,
+        who.has_global(&state.pool, "companies.create").await?,
+    )?;
+    let mut tx = state.pool.begin().await?;
     review::audit(
-        &mut *state.pool.acquire().await?,
+        &mut tx,
         id,
         pending.source,
         &pending.hash,
         "cancelled",
         &Default::default(),
+        plan.review.company_id,
+    )
+    .await?;
+    auth::audit_change(
+        &mut tx,
+        &who,
+        "cancel_registry",
+        "registry_import",
+        Some(id.to_string()),
+        plan.review.company_id,
         None,
     )
     .await?;
+    tx.commit().await?;
     *entry = None;
     state.previews.lock().unwrap().remove(&id);
     Ok(StatusCode::NO_CONTENT)
@@ -499,5 +526,17 @@ impl From<sqlx::Error> for Problem {
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         (self.0, Json(serde_json::json!({"message":self.1}))).into_response()
+    }
+}
+
+impl From<auth::Error> for Problem {
+    fn from(error: auth::Error) -> Self {
+        match error {
+            auth::Error::Denied => Self(
+                StatusCode::FORBIDDEN,
+                "Você não tem acesso a este registro.".into(),
+            ),
+            _ => Self::internal(),
+        }
     }
 }

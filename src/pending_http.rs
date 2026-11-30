@@ -1,4 +1,6 @@
+use crate::auth::{self, Principal};
 use crate::esocial_http::loopback_browser_request;
+use axum::Extension;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -30,8 +32,10 @@ struct Page {
 
 async fn list(
     State(pool): State<PgPool>,
+    Extension(who): Extension<Principal>,
     Query(page): Query<Page>,
 ) -> Result<Json<serde_json::Value>, Problem> {
+    let scope = who.scope(&pool, "relationships.resolve").await?;
     let offset = page.offset.unwrap_or_default().clamp(0, 100_000);
     let items = sqlx::query_scalar::<_,serde_json::Value>(
         "WITH pending_groups AS (
@@ -72,10 +76,10 @@ async fn list(
          ), page AS (
            SELECT h.*,c.legal_name AS company,p.name AS worker
            FROM combined h LEFT JOIN core.companies c ON c.id=h.company_id
-           LEFT JOIN core.people p ON p.cpf=h.cpf
+           LEFT JOIN core.people p ON p.cpf=h.cpf WHERE h.company_id=ANY($2)
            ORDER BY coalesce(h.competence,h.event_date) DESC NULLS LAST,h.hash,h.group,h.issue LIMIT 51 OFFSET $1
          ) SELECT to_jsonb(page) FROM page",
-    ).bind(offset).fetch_all(&pool).await?;
+    ).bind(offset).bind(scope).fetch_all(&pool).await?;
     let more = items.len() > 50;
     Ok(Json(
         serde_json::json!({"items":items.into_iter().take(50).collect::<Vec<_>>(),"more":more}),
@@ -96,6 +100,7 @@ impl Source {
 
 async fn relationships(
     State(pool): State<PgPool>,
+    Extension(who): Extension<Principal>,
     Query(source): Query<Source>,
 ) -> Result<Json<Vec<serde_json::Value>>, Problem> {
     if !source.valid() {
@@ -105,9 +110,9 @@ async fn relationships(
         SELECT DISTINCT r.id,r.matricula,r.admission,r.termination,s.status FROM scope e
         JOIN esocial.employment_relationships r ON r.company_id=e.company_id AND r.person_id=e.person_id
           AND NOT r.cadastral_inactive AND (e.matricula IS NULL OR r.matricula=e.matricula)
-        LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id ORDER BY r.id LIMIT 101)
+        LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id WHERE e.company_id=ANY($3) ORDER BY r.id LIMIT 101)
         SELECT to_jsonb(choices) FROM choices"))
-        .bind(source.hash).bind(source.group).fetch_all(&pool).await?;
+        .bind(source.hash).bind(source.group).bind(who.scope(&pool, "relationships.resolve").await?).fetch_all(&pool).await?;
     if rows.len() > 100 {
         return Err(Problem::TooMany);
     }
@@ -123,25 +128,42 @@ struct Resolution {
 
 async fn resolve(
     State(pool): State<PgPool>,
+    Extension(who): Extension<Principal>,
     Json(input): Json<Resolution>,
 ) -> Result<Json<()>, Problem> {
     if !input.source.valid() || input.relationship_id <= 0 {
         return Err(Problem::Invalid);
     }
+    let scope = who.scope(&pool, "relationships.resolve").await?;
     let mut tx = pool.begin().await?;
     crate::ingest_jobs::lock_publication(&mut tx).await?;
     let inserted=sqlx::query("INSERT INTO esocial.remuneration_relationship_resolution(xml_hash,ordinal,relationship_id)
       SELECT p.xml_hash,p.ordinal,r.id FROM esocial.effective_remuneration p
       JOIN esocial.employment_relationships r ON r.id=$3 AND r.person_id=p.person_id AND r.company_id=p.company_id
          AND NOT r.cadastral_inactive AND (p.matricula IS NULL OR p.matricula=r.matricula)
-      WHERE p.xml_hash=$1 AND p.declaration_group=$2 AND p.environment='1'
+      WHERE p.xml_hash=$1 AND p.declaration_group=$2 AND p.company_id=ANY($4) AND p.environment='1'
           AND p.identity_state IN ('matricula_missing','relationship_unresolved')
       ON CONFLICT DO NOTHING")
-      .bind(input.source.hash).bind(input.source.group).bind(input.relationship_id)
+      .bind(input.source.hash).bind(input.source.group).bind(input.relationship_id).bind(&scope)
       .execute(&mut *tx).await?.rows_affected();
     if inserted == 0 {
         return Err(Problem::Conflict);
     }
+    let company: i64 =
+        sqlx::query_scalar("SELECT company_id FROM esocial.employment_relationships WHERE id=$1")
+            .bind(input.relationship_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    auth::audit_change(
+        &mut tx,
+        &who,
+        "resolve_relationship",
+        "relationship",
+        Some(input.relationship_id.to_string()),
+        Some(company),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(()))
 }
@@ -178,5 +200,11 @@ impl IntoResponse for Problem {
             ),
         };
         (status, Json(serde_json::json!({"message":message}))).into_response()
+    }
+}
+
+impl From<auth::Error> for Problem {
+    fn from(_: auth::Error) -> Self {
+        Self::Database
     }
 }

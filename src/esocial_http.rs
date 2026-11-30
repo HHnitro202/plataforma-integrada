@@ -142,7 +142,14 @@ pub(crate) async fn loopback_browser_request(request: Request, next: Next) -> Re
         .headers()
         .get("sec-fetch-site")
         .is_none_or(|value| value == "same-origin");
-    let mut response = if loopback && browser_request && same_origin {
+    let mut response = if (loopback
+        || request
+            .extensions()
+            .get::<crate::auth::VerifiedOrigin>()
+            .is_some())
+        && browser_request
+        && same_origin
+    {
         next.run(request).await
     } else {
         ApiError(ErrorCode::RequestOrigin).into_response()

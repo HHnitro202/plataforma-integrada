@@ -1,0 +1,256 @@
+mod accounts;
+mod crypto;
+mod guard;
+mod session;
+
+pub use accounts::provision;
+pub use guard::{protect, routes, VerifiedOrigin};
+mod policy;
+
+use axum::{
+    http::{header, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use sqlx::{PgPool, Postgres, Transaction};
+use std::{net::IpAddr, sync::Arc};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Service {
+    pool: PgPool,
+    origin: String,
+    authority: String,
+    proxy: Option<IpAddr>,
+    proxy_secret: Option<String>,
+
+    idle: i32,
+    absolute: i32,
+    slots: Arc<Semaphore>,
+}
+
+impl Service {
+    pub fn from_env(pool: PgPool) -> anyhow::Result<Self> {
+        let origin = crate::config::setting("PLATFORM_AUTH_ORIGIN")?
+            .unwrap_or_else(|| "https://localhost:8443".into());
+        let proxy = crate::config::setting("PLATFORM_TRUSTED_PROXY")?
+            .map(|value| value.parse())
+            .transpose()?;
+        let proxy_secret = crate::config::setting("PLATFORM_PROXY_SECRET")?;
+        let idle = duration_setting("PLATFORM_SESSION_IDLE_SECONDS", 3_600)?;
+        let absolute = duration_setting("PLATFORM_SESSION_ABSOLUTE_SECONDS", 43_200)?;
+        Self::new(pool, origin, proxy.zip(proxy_secret), idle, absolute)
+    }
+
+    pub fn new(
+        pool: PgPool,
+        origin: String,
+        transport: Option<(IpAddr, String)>,
+        idle: i32,
+        absolute: i32,
+    ) -> anyhow::Result<Self> {
+        let uri: Uri = origin.parse()?;
+        let authority = uri
+            .authority()
+            .ok_or_else(|| anyhow::anyhow!("Set a canonical HTTPS PLATFORM_AUTH_ORIGIN"))?;
+        anyhow::ensure!(
+            uri.scheme_str() == Some("https")
+                && origin == format!("https://{authority}")
+                && !authority.as_str().contains('@'),
+            "Set PLATFORM_AUTH_ORIGIN to a canonical HTTPS origin with no path"
+        );
+        let (proxy, proxy_secret) = match transport {
+            Some((peer, secret)) if peer.is_loopback() && crypto::canonical_token(&secret) => (Some(peer), Some(secret)),
+            _ => anyhow::bail!("Set PLATFORM_TRUSTED_PROXY to a loopback IP and PLATFORM_PROXY_SECRET to 64 lowercase hexadecimal characters"),
+        };
+        anyhow::ensure!(
+            idle > 0 && absolute >= idle,
+            "Invalid session expiration configuration"
+        );
+        Ok(Self {
+            pool,
+            authority: authority.to_string(),
+            origin,
+            proxy,
+            proxy_secret,
+            idle,
+            absolute,
+            slots: Arc::new(Semaphore::new(4)),
+        })
+    }
+}
+
+fn duration_setting(name: &'static str, fallback: i32) -> anyhow::Result<i32> {
+    Ok(crate::config::setting(name)?
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(fallback))
+}
+
+#[derive(Clone, sqlx::FromRow)]
+pub struct Principal {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    pub login: String,
+    csrf_digest: Vec<u8>,
+    pub request_id: Uuid,
+}
+
+impl Principal {
+    pub async fn scope(&self, db: &PgPool, permission: &str) -> Result<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT cr.company_id FROM auth.company_roles cr
+             JOIN auth.role_permissions rp ON rp.role=cr.role
+             JOIN auth.permissions p ON p.code=rp.permission AND NOT p.global_only
+             WHERE cr.user_id=$1 AND rp.permission=$2
+             AND EXISTS (SELECT FROM auth.sessions s JOIN auth.users u ON u.id=s.user_id
+               WHERE s.id=$3 AND s.user_id=$1 AND s.revoked_at IS NULL AND u.disabled_at IS NULL
+                 AND s.credential_version=u.credential_version AND s.idle_until>clock_timestamp()
+                 AND s.absolute_until>clock_timestamp())
+             AND EXISTS (SELECT FROM auth.company_roles a JOIN auth.role_permissions ap ON ap.role=a.role
+               WHERE a.user_id=cr.user_id AND a.company_id=cr.company_id AND ap.permission='companies.access')",
+        ).bind(self.user_id).bind(permission).bind(self.session_id).fetch_all(db).await?)
+    }
+
+    pub async fn company(&self, db: &PgPool, permission: &str, id: i64) -> Result<()> {
+        self.scope(db, permission)
+            .await?
+            .contains(&id)
+            .then_some(())
+            .ok_or(Error::Denied)
+    }
+
+    pub async fn has_global(&self, db: &PgPool, permission: &str) -> Result<bool> {
+        global(db, self.user_id, self.session_id, permission).await
+    }
+
+    pub async fn global(&self, db: &PgPool, permission: &str) -> Result<()> {
+        global(db, self.user_id, self.session_id, permission)
+            .await?
+            .then_some(())
+            .ok_or(Error::Denied)
+    }
+
+    pub fn owns(&self, owner: (Uuid, Uuid)) -> bool {
+        owner == self.owner()
+    }
+
+    pub async fn dashboard(&self, db: &PgPool) -> Result<platform_core::PlatformStatus> {
+        let companies = self.scope(db, "companies.access").await?.len();
+        let (queued, completed) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE i.state IN ('queued','running')),
+                    count(*) FILTER (WHERE i.state='completed' AND EXISTS
+                     (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id)
+                       AND NOT EXISTS (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id
+                        AND (v.company_id IS NULL OR NOT(v.company_id=ANY($2)))))
+             FROM esocial.archive_imports i JOIN esocial.import_batches b ON b.id=i.batch_id WHERE b.owner_user=$1")
+            .bind(self.user_id).bind(self.scope(db, "imports.history").await?).fetch_one(db).await?;
+        Ok(platform_core::PlatformStatus {
+            companies: companies as i64,
+            queued,
+            completed,
+        })
+    }
+
+    pub fn owner(&self) -> (Uuid, Uuid) {
+        (self.user_id, self.session_id)
+    }
+}
+
+async fn global(db: &PgPool, user: Uuid, session: Uuid, permission: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM auth.global_roles a JOIN auth.role_permissions rp ON rp.role=a.role
+         JOIN auth.permissions p ON p.code=rp.permission AND p.global_only
+         JOIN auth.users u ON u.id=a.user_id JOIN auth.sessions s ON s.user_id=u.id
+         WHERE a.user_id=$1 AND rp.permission=$2 AND s.id=$3
+           AND s.revoked_at IS NULL AND u.disabled_at IS NULL AND s.credential_version=u.credential_version
+           AND s.idle_until>clock_timestamp() AND s.absolute_until>clock_timestamp())"
+    ).bind(user).bind(permission).bind(session).fetch_one(db).await?)
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Session,
+    Authentication,
+    Denied,
+    Origin,
+    Busy,
+    Unavailable,
+    Password,
+    Input,
+    Conflict,
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            Self::Session => (StatusCode::UNAUTHORIZED, "Sua sessão terminou. Entre novamente para continuar."),
+            Self::Authentication => (StatusCode::UNAUTHORIZED, "Não foi possível entrar. Confira os dados ou solicite acesso novamente."),
+            Self::Denied => (StatusCode::FORBIDDEN, "Você não tem permissão para esta operação."),
+            Self::Origin => (StatusCode::FORBIDDEN, "A solicitação não pôde ser validada. Abra a plataforma pelo endereço seguro."),
+            Self::Busy => (StatusCode::TOO_MANY_REQUESTS, "Muitas tentativas. Aguarde antes de tentar novamente."),
+            Self::Password => (StatusCode::BAD_REQUEST, "Use uma senha de 15 a 1024 caracteres, com até 1024 bytes."),
+            Self::Input => (StatusCode::BAD_REQUEST, "Confira os dados informados."),
+            Self::Conflict => (StatusCode::CONFLICT, "A alteração deixaria a plataforma sem administrador recuperável ou conflita com um cadastro existente."),
+            Self::Database(_) | Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "A plataforma está temporariamente indisponível."),
+        };
+        (
+            status,
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({ "message": message })),
+        )
+            .into_response()
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Error {}
+
+pub async fn audit_change(
+    tx: &mut Transaction<'_, Postgres>,
+    who: &Principal,
+    action: &str,
+    resource: &str,
+    target: Option<String>,
+    company: Option<i64>,
+    job: Option<i64>,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO audit.events(actor_id,actor_kind,action,resource,target,company_id,outcome,request_id,job_id)
+                 VALUES($1,'user',$2,$3,$4,$5,'success',$6,$7)")
+        .bind(who.user_id).bind(action).bind(resource).bind(target).bind(company)
+        .bind(who.request_id).bind(job).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn audit_denial(
+    db: &PgPool,
+    who: Option<&Principal>,
+    request: Uuid,
+    action: &str,
+    outcome: &str,
+) {
+    let _ = sqlx::query(
+        "INSERT INTO audit.events(actor_id,actor_kind,action,resource,outcome,request_id)
+                        VALUES($1,$2,$3,'access',$4,$5)",
+    )
+    .bind(who.map(|p| p.user_id))
+    .bind(if who.is_some() { "user" } else { "anonymous" })
+    .bind(action)
+    .bind(outcome)
+    .bind(request)
+    .execute(db)
+    .await;
+}
