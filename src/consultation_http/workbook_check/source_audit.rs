@@ -1,9 +1,9 @@
 //! Compare a complete retained source with the published employer scope.
-use super::{Comparison, WorkerSheet};
+use super::findings::Findings;
 use anyhow::{ensure, Context, Result};
 use module_esocial::{
-    business::{reconcile, Authority, BusinessDocument, Header, Kind},
-    consultation::{CompanyOption, Dataset, Remuneration},
+    business::{reconcile, Authority, BusinessDocument, Decision, Header, Kind},
+    consultation::Remuneration,
     ingestion::{index, Progress},
     model::Decimal,
     MAX_ARCHIVE_BYTES,
@@ -67,52 +67,54 @@ impl Archive {
         })
     }
 
-    pub(super) async fn compare_publication(
-        &mut self,
-        pool: &PgPool,
-        company: i64,
-        check: &mut Comparison,
-    ) -> Result<()> {
-        let mut tx = pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        let authorities: BTreeSet<_> = sqlx::query_as::<_, (String, String)>(
-            "SELECT kind,number FROM core.company_identifiers WHERE company_id=$1",
-        )
-        .bind(company)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .map(|(kind, number)| Authority {
-            kind,
-            number,
-            environment: "1".into(),
-        })
-        .collect();
-        self.sources.retain(|_, event| {
-            event
-                .declaration
-                .header
-                .authority
-                .as_ref()
-                .is_some_and(|id| authorities.contains(id))
-        });
+    /// Keep one employer's events and reconcile them without a database.
+    pub(super) fn restrict(&mut self, authority: &Authority) -> Result<()> {
+        self.sources
+            .retain(|_, event| event.declaration.header.authority.as_ref() == Some(authority));
         ensure!(
             !self.sources.is_empty(),
             "Archive has no production events for the company"
         );
+        self.effective = self
+            .decisions()
+            .into_iter()
+            .filter(|decision| decision.state == "effective")
+            .map(|decision| decision.xml_hash)
+            .collect();
+        Ok(())
+    }
+
+    fn decisions(&self) -> Vec<Decision> {
         let headers: Vec<Header> = self
             .sources
             .values()
             .map(|event| event.declaration.header.clone())
             .collect();
-        let decisions = reconcile(&headers);
-        self.effective = decisions
-            .iter()
-            .filter(|decision| decision.state == "effective")
-            .map(|decision| decision.xml_hash.clone())
-            .collect();
+        reconcile(&headers)
+    }
+
+    pub(super) async fn compare_publication(
+        &self,
+        pool: &PgPool,
+        company: i64,
+        authority: &Authority,
+        check: &mut Findings,
+    ) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let registered: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind,number FROM core.company_identifiers WHERE company_id=$1")
+                .bind(company)
+                .fetch_all(&mut *tx)
+                .await?;
+        check.equal(
+            "Registered employer",
+            &vec![(authority.kind.clone(), authority.number.clone())],
+            &registered,
+        );
+        let decisions = self.decisions();
         let mut published: BTreeMap<_, _> = sqlx::query_as::<_, (String, Value)>(
             "SELECT e.xml_hash, jsonb_build_object('header',e.header,
                 'scope',jsonb_build_array(e.employer_kind,e.employer_number,e.environment,
@@ -262,7 +264,8 @@ impl Archive {
         Ok(())
     }
 
-    pub(super) fn dataset(&self, company: CompanyOption, periods: &[String]) -> Dataset {
+    /// Effective monthly items of the selected competences.
+    pub(super) fn items(&self, periods: &[String]) -> Vec<Remuneration> {
         let mut remuneration = Vec::new();
         for hash in &self.effective {
             let event = &self.sources[hash].declaration;
@@ -301,87 +304,7 @@ impl Archive {
                 });
             }
         }
-        Dataset {
-            company,
-            company_periods: remuneration
-                .iter()
-                .map(|line| line.period.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-            catalogs: Vec::new(),
-            registrations: Vec::new(),
-            rules: Vec::new(),
-            remuneration,
-            pending: Vec::new(),
-        }
-    }
-
-    pub(super) fn context(&self, cpf: &str, period: &str, code: &str) -> Vec<String> {
-        self.effective
-            .iter()
-            .filter_map(|hash| {
-                let event = &self.sources[hash];
-                let declaration = &event.declaration;
-                (declaration.header.cpf.as_deref() == Some(cpf)
-                    && declaration.header.competence.as_deref() == Some(period))
-                .then_some(event)
-            })
-            .flat_map(|event| {
-                event
-                    .declaration
-                    .lines
-                    .iter()
-                    .filter(move |line| line.period_kind == "monthly" && line.code == code)
-                    .map(move |line| {
-                        format!(
-                            "{} · matrícula {} · table {}",
-                            event.source(),
-                            line.matricula.as_deref().unwrap_or("absent"),
-                            line.rubric_table
-                        )
-                    })
-            })
-            .collect()
-    }
-
-    // The reference uses a CPF grid but still states the contributing matrículas.
-    pub(super) fn compare_relationships(
-        &self,
-        expected: &BTreeMap<String, WorkerSheet>,
-        archive: &Dataset,
-        check: &mut Comparison,
-    ) {
-        let mut links: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        for item in &archive.remuneration {
-            if let Some(matricula) = item.matricula.as_deref() {
-                links
-                    .entry(item.cpf.as_str())
-                    .or_default()
-                    .insert(matricula);
-            }
-        }
-        for (cpf, sheet) in expected {
-            let actual = links.get(cpf.as_str()).cloned().unwrap_or_default();
-            let listed: BTreeSet<_> = sheet.matriculas.iter().map(String::as_str).collect();
-            if !listed.is_empty() && actual != listed {
-                let missing: Vec<_> = listed.difference(&actual).copied().collect();
-                let additional: Vec<_> = actual.difference(&listed).copied().collect();
-                let message = format!(
-                    "Original sheet {} · listed matrículas {listed:?} · source {actual:?}",
-                    sheet.number
-                );
-                if missing.is_empty() {
-                    check.representation.push(format!(
-                        "{message} · additional source relationships {additional:?} · CPF grid remains the numerical comparison"
-                    ));
-                } else {
-                    check.differences.push(format!(
-                        "{message} · listed relationships missing from source"
-                    ));
-                }
-            }
-        }
+        remuneration
     }
 }
 
@@ -403,7 +326,7 @@ fn canonical_decimal(value: &mut Value) {
 }
 
 fn compare_fields(
-    check: &mut Comparison,
+    check: &mut Findings,
     location: &str,
     expected: &Value,
     actual: Option<&Value>,
