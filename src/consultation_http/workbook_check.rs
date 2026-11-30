@@ -14,6 +14,10 @@ mod findings;
 mod package;
 #[allow(dead_code)]
 mod formula;
+#[allow(dead_code)]
+mod model;
+#[allow(dead_code)]
+mod spec;
 mod source_audit;
 mod workbook_summary;
 
