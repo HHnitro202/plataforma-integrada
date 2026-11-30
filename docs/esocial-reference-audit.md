@@ -99,7 +99,7 @@ The script also fails if a required validator test disappears. With LibreOffice 
 
 ## Run the private regression
 
-Output can identify workers. Redirect it to a private file. Use the runtime database account. Adding `options=-c%20default_transaction_read_only%3Don` to its URL makes every statement read-only.
+Output can identify workers. Redirect it to a private file. `scripts/run-one.sh` fails unless exactly one test ran, because Cargo succeeds when a name matches nothing. Use the runtime database account. Adding `options=-c%20default_transaction_read_only%3Don` to its URL makes every statement read-only.
 
 ```bash
 umask 077
@@ -107,17 +107,14 @@ export ESOCIAL_EXPECTED_SPEC=./fixtures/private/expected.json
 export ESOCIAL_REFERENCE_XLSX=./fixtures/private/reference.xlsx
 export ESOCIAL_REFERENCE_ARCHIVE=./fixtures/private/source.zip
 
-private() {
-    cargo test --locked -p platform-web --features ssr --lib "$1" -- --ignored --nocapture
-}
 # Reference against the XML, for every variant. No database.
-private private_reference_matches_the_source > fixtures/private/reference.txt 2>&1
+scripts/run-one.sh private_reference_matches_the_source > fixtures/private/reference.txt 2>&1
 # XML, PostgreSQL, report and generated workbook, for every variant.
-private private_publication_matches_the_source > fixtures/private/publication.txt 2>&1
+scripts/run-one.sh private_publication_matches_the_source > fixtures/private/publication.txt 2>&1
 # A browser download against the XML. No database.
 ESOCIAL_EXPECTED_VARIANT=company-inclusive \
 ESOCIAL_EXPORTED_XLSX=./fixtures/private/download.xlsx \
-    private private_export_matches_the_source > fixtures/private/export.txt 2>&1
+    scripts/run-one.sh private_export_matches_the_source > fixtures/private/export.txt 2>&1
 ```
 
 The archive must be the complete retained source of the company. An export or a reference for another interval must fail, and the output names the fields that differ. Keep one such file as a negative control.
@@ -126,8 +123,7 @@ The archive must be the complete retained source of the company. An export or a 
 
 ```bash
 ESOCIAL_RECALC_XLSX=./fixtures/private/download.xlsx \
-    cargo test --locked -p platform-web --features ssr --lib recalculates_private_workbook \
-    -- --ignored --nocapture
+    scripts/run-one.sh recalculates_private_workbook
 ```
 
 The test works on temporary copies. It removes every stored result and confirms that none is left, calculates with LibreOffice, and compares each formula cell. It first does the same with a deliberately corrupted copy. If that copy shows no difference, nothing was recalculated and the test fails. Set `SOFFICE` to use another executable. To recalculate by hand, remove the stored results first or force a hard recalculation, and always include a corrupted control.
