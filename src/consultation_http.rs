@@ -169,9 +169,10 @@ async fn export_xlsx(
             )
         }
     })?;
-    who.company(&service.pool, "payroll.export", company_id)
+    let mut tx = auth::transaction::begin(&service.pool).await?;
+    who.guard(&mut tx, None).await?;
+    who.company_tx(&mut tx, "payroll.export", company_id)
         .await?;
-    let mut tx = service.pool.begin().await?;
     auth::audit_change(
         &mut tx,
         &who,
@@ -320,7 +321,10 @@ impl Problem {
     }
 }
 impl From<sqlx::Error> for Problem {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        if let Some((status, message)) = crate::auth::mutation_error(&error) {
+            return Self(status, message);
+        }
         Self::unavailable()
     }
 }
@@ -333,6 +337,11 @@ impl IntoResponse for Problem {
 impl From<auth::Error> for Problem {
     fn from(error: auth::Error) -> Self {
         match error {
+            auth::Error::Database(error) => error.into(),
+            auth::Error::Session => Self(
+                StatusCode::UNAUTHORIZED,
+                "Sua sessão terminou. Entre novamente para continuar.",
+            ),
             auth::Error::Denied => {
                 Self(StatusCode::FORBIDDEN, "Você não tem acesso a esta empresa.")
             }

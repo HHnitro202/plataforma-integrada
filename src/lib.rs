@@ -36,3 +36,27 @@ pub fn hydrate() {
 #[cfg(feature = "ssr")]
 pub mod ingest_jobs;
 mod ingest_page;
+
+#[cfg(feature = "hydrate")]
+pub(crate) fn csrf_header(
+    request: gloo_net::http::RequestBuilder,
+) -> gloo_net::http::RequestBuilder {
+    use wasm_bindgen::JsCast;
+    let token = leptos::prelude::document()
+        .dyn_into::<web_sys::HtmlDocument>()
+        .ok()
+        .and_then(|document| document.cookie().ok())
+        .and_then(|cookies| {
+            cookies.split(';').find_map(|cookie| {
+                cookie
+                    .trim()
+                    .strip_prefix("__Host-platform-csrf=")
+                    .map(str::to_owned)
+            })
+        });
+    if let Some(token) = token {
+        request.header("x-platform-csrf", &token)
+    } else {
+        request
+    }
+}

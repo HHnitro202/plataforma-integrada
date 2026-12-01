@@ -2,8 +2,11 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{DirBuilder, File},
-    io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -11,17 +14,19 @@ use uuid::Uuid;
 pub(super) struct Storage {
     pub root: PathBuf,
     directory: File,
+    shared: bool,
 }
 
 impl Storage {
-    pub fn open(path: PathBuf, site_root: Option<&str>) -> Result<Self> {
-        Self::open_with_fixtures(path, site_root, std::path::absolute("fixtures")?)
+    pub fn open(path: PathBuf, site_root: Option<&str>, shared: bool) -> Result<Self> {
+        Self::open_with_fixtures(path, site_root, std::path::absolute("fixtures")?, shared)
     }
 
     fn open_with_fixtures(
         path: PathBuf,
         site_root: Option<&str>,
         fixtures: PathBuf,
+        shared: bool,
     ) -> Result<Self> {
         let absolute = std::path::absolute(&path)?;
         let public = std::path::absolute("public")?;
@@ -40,11 +45,13 @@ impl Storage {
             "Managed storage must be separate from project fixtures"
         );
 
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&absolute)
-            .context("Cannot provision managed storage directory")?;
+        if !shared {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&absolute)
+                .context("Cannot provision managed storage directory")?;
+        }
         ensure!(
             !absolute.symlink_metadata()?.file_type().is_symlink(),
             "Managed storage directory must be a real directory"
@@ -63,7 +70,11 @@ impl Storage {
             }
         }
         let directory = File::open(&root)?;
-        let store = Self { root, directory };
+        let store = Self {
+            root,
+            directory,
+            shared,
+        };
         store.check_access()?;
         Ok(store)
     }
@@ -72,8 +83,8 @@ impl Storage {
         let info = self.root.symlink_metadata()?;
         let opened = self.directory.metadata()?;
         ensure!(
-            info.is_dir() && info.mode() & 0o777 == 0o700,
-            "Managed storage directory must be private (0700)"
+            info.is_dir() && info.mode() & 0o7777 == if self.shared { 0o2770 } else { 0o700 },
+            "Managed storage must use mode 0700 (private) or 2770 (explicit shared service group)"
         );
         ensure!(
             info.dev() == opened.dev() && info.ino() == opened.ino(),
@@ -106,6 +117,26 @@ impl Storage {
             ));
         }
         Ok(file)
+    }
+
+    pub fn retained_permissions(&self) -> std::fs::Permissions {
+        std::fs::Permissions::from_mode(if self.shared { 0o640 } else { 0o600 })
+    }
+
+    pub fn worker_scratch(&self, configured: Option<&Path>) -> Result<PathBuf> {
+        let Some(path) = configured else {
+            ensure!(
+                !self.shared,
+                "Configure a private ESOCIAL_WORKER_SCRATCH_DIR outside managed storage"
+            );
+            return Ok(self.root.clone());
+        };
+        let scratch = Storage::open(path.to_path_buf(), None, false)?;
+        ensure!(
+            !overlap(&scratch.root, &self.root),
+            "Worker scratch and retained storage must be separate"
+        );
+        Ok(scratch.root)
     }
 
     pub fn sync(&self) -> io::Result<()> {
@@ -153,6 +184,7 @@ impl Storage {
         output.set_len(0)?;
         let mut input = source()?.take(limit + 1);
         let result = copy_hash(&mut input, &mut output, limit)?;
+        output.set_permissions(self.retained_permissions())?;
         output.sync_all()?;
         // Make the immutable source visible without replacing a previously
         // published file. A crash before unlink leaves two names for one inode.
@@ -176,7 +208,7 @@ mod tests {
     fn provisions_private_storage_and_detects_revoked_access() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("storage/esocial");
-        let storage = Storage::open(path.clone(), None).unwrap();
+        let storage = Storage::open(path.clone(), None, false).unwrap();
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(
             path.parent()
@@ -190,16 +222,95 @@ mod tests {
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert!(storage.check_access().is_err());
-        assert!(Storage::open(path.clone(), None).is_err());
+        assert!(Storage::open(path.clone(), None, false).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(Storage::open(PathBuf::from("fixtures/private"), None).is_err());
+        assert!(Storage::open(PathBuf::from("fixtures/private"), None, false).is_err());
         let fixtures = temp.path().join("fixtures");
         std::fs::create_dir(&fixtures).unwrap();
         let redirected = temp.path().join("redirected");
         std::os::unix::fs::symlink(&fixtures, &redirected).unwrap();
-        assert!(Storage::open_with_fixtures(redirected.join("managed"), None, fixtures).is_err());
+        assert!(
+            Storage::open_with_fixtures(redirected.join("managed"), None, fixtures, false).is_err()
+        );
         assert!(!redirected.join("managed").exists());
     }
+    #[test]
+    fn parser_uses_verified_nested_archive_after_retained_bytes_change() {
+        use std::io::Cursor;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        fn zip(name: &str, bytes: &[u8]) -> Vec<u8> {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let retained = directory.path().join("retained.zip");
+        let inner = zip(
+            "event.xml",
+            b"<eSocial><evtRemun Id='Fictional'/></eSocial>",
+        );
+        let approved = zip("nested.zip", &inner);
+        std::fs::write(&retained, &approved).unwrap();
+        let expected = (
+            approved.len() as i64,
+            format!("{:x}", Sha256::digest(&approved)),
+        );
+        let open = || File::open(&retained).unwrap();
+        let copy = || verified_snapshot(open(), approved.len() as u64, &expected, directory.path());
+
+        let snapshot = copy().unwrap();
+        // An overwrite on the original inode does not change the approved copy.
+        std::fs::write(&retained, vec![0; approved.len()]).unwrap();
+        assert!(copy().unwrap_err().to_string().contains("source_changed"));
+        std::fs::remove_file(&retained).unwrap();
+        std::fs::write(&retained, b"replacement file").unwrap();
+        assert!(copy().is_err());
+
+        let progress = module_esocial::ingestion::index_source(
+            snapshot,
+            approved.len() as u64,
+            directory.path(),
+            false,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(progress.xml_documents, 1);
+        assert_eq!(progress.nested_archives, 1);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}
+
+pub(super) fn verified_snapshot(
+    source: File,
+    limit: u64,
+    expected: &(i64, String),
+    scratch: &Path,
+) -> Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    // No path names the snapshot. The worker-private directory and separate
+    // service UID protect it from the processes that can edit retained files.
+    let mut output = File::from(rustix::fs::open(
+        scratch,
+        OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let count = io::copy(&mut source.take(limit + 1), &mut output)?;
+    ensure!(
+        count == expected.0 as u64 && count <= limit,
+        "source_changed"
+    );
+    output.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    let mut snapshot = File::open(format!("/proc/self/fd/{}", output.as_raw_fd()))?;
+    drop(output);
+    let observed = copy_hash(&mut (&mut snapshot).take(limit + 1), &mut io::sink(), limit)?;
+    ensure!(&observed == expected, "source_changed");
+    snapshot.seek(SeekFrom::Start(0))?;
+    Ok(snapshot)
 }
 
 pub(super) fn fingerprint(file: File, limit: u64) -> Result<(i64, String)> {

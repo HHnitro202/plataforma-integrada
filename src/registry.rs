@@ -765,7 +765,7 @@ pub(crate) mod api {
             .map_err(|_| FAILURE.into())
     }
     fn session(request: RequestBuilder) -> RequestBuilder {
-        request.header("x-esocial-request", "1")
+        crate::csrf_header(request.header("x-esocial-request", "1"))
     }
     pub async fn get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
         json(

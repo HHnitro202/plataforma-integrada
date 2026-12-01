@@ -5,8 +5,9 @@ After=network-online.target platform-worker.service
 
 [Service]
 Type=simple
-User=platform
-Group=platform
+User=platform-web
+Group=platform-web
+SupplementaryGroups=platform-esocial
 WorkingDirectory=/opt/platform
 EnvironmentFile=/etc/platform/runtime.env
 Environment=LEPTOS_OUTPUT_NAME=platform-web
@@ -21,8 +22,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-StateDirectory=platform/esocial
-StateDirectoryMode=0700
+ReadWritePaths=/var/lib/platform/esocial
+Environment=ESOCIAL_STORAGE_SHARED=1
 UMask=0077
 
 [Install]

@@ -134,9 +134,18 @@ async fn resolve(
     if !input.source.valid() || input.relationship_id <= 0 {
         return Err(Problem::Invalid);
     }
-    let scope = who.scope(&pool, "relationships.resolve").await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = auth::transaction::begin(&pool).await?;
+    who.guard(&mut tx, None).await?;
     crate::ingest_jobs::lock_publication(&mut tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::registry_http::REGISTRY_WRITE_LOCK)
+        .execute(&mut *tx)
+        .await?;
+
+    let scope = who.scope_tx(&mut tx, "relationships.resolve").await?;
+    if scope.is_empty() {
+        return Err(auth::Error::Denied.into());
+    }
     let inserted=sqlx::query("INSERT INTO esocial.remuneration_relationship_resolution(xml_hash,ordinal,relationship_id)
       SELECT p.xml_hash,p.ordinal,r.id FROM esocial.effective_remuneration p
       JOIN esocial.employment_relationships r ON r.id=$3 AND r.person_id=p.person_id AND r.company_id=p.company_id
@@ -169,19 +178,26 @@ async fn resolve(
 }
 
 enum Problem {
+    Denied,
     Invalid,
     Conflict,
     TooMany,
+    Write(StatusCode, &'static str),
     Database,
 }
 impl From<sqlx::Error> for Problem {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        if let Some((status, message)) = crate::auth::mutation_error(&error) {
+            return Self::Write(status, message);
+        }
         Self::Database
     }
 }
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let (status, message) = match self {
+            Self::Write(status, message) => (status, message),
+            Self::Denied => (StatusCode::FORBIDDEN, "Você não tem acesso a este recurso."),
             Self::Invalid => (
                 StatusCode::BAD_REQUEST,
                 "Selecione uma origem e um vínculo válidos.",
@@ -204,7 +220,11 @@ impl IntoResponse for Problem {
 }
 
 impl From<auth::Error> for Problem {
-    fn from(_: auth::Error) -> Self {
-        Self::Database
+    fn from(error: auth::Error) -> Self {
+        match error {
+            auth::Error::Database(error) => error.into(),
+            auth::Error::Denied | auth::Error::Session => Self::Denied,
+            _ => Self::Database,
+        }
     }
 }

@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
         },
         Some("--worker") if args.len() == 1 || (args.len() == 2 && args[1] == "--once") => {
             let config = ingest_jobs::Config::from_env(None)?;
-            return ingest_jobs::run(db::connect().await?, config, args.len() == 2).await;
+            return ingest_jobs::run(db::worker_connection().await?, config, args.len() == 2).await;
         },
         Some("--dev") if args.len() == 1 => explicit_dev = true,
         None => {},
@@ -95,10 +95,11 @@ async fn main() -> anyhow::Result<()> {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     );
     if let (true, Some(ingestion)) = (mode.run_worker, ingestion) {
+        let worker_pool = db::worker_connection().await?;
         println!("Starting eSocial import processor with the development web server");
         tokio::select! {
             result = web => result?,
-            result = ingest_jobs::run(pool, ingestion, false) => result?,
+            result = ingest_jobs::run(worker_pool, ingestion, false) => result?,
         }
     } else {
         web.await?;

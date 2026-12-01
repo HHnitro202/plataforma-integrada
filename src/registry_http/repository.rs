@@ -19,8 +19,12 @@ use super::{Problem, Result};
 
 pub const WRITE_LOCK: i64 = 21120;
 
-pub async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
-    let mut tx = pool.begin().await?;
+pub async fn begin_authorized(
+    pool: &PgPool,
+    who: &Principal,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = auth::transaction::begin(pool).await?;
+    who.guard(&mut tx, None).await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(WRITE_LOCK)
         .execute(&mut *tx)
@@ -113,9 +117,7 @@ pub async fn legacy_candidates(
         "SELECT company_id,legal_name FROM core.legacy_employer_candidates WHERE number=$1 ORDER BY company_id LIMIT 101")
         .bind(&employer.number).fetch_all(conn).await?;
     if candidates.len() > 100 {
-        return Err(Problem::conflict(
-            "Há mais de 100 empresas legadas para esta raiz. Revise as associações.",
-        ));
+        return Err(Problem::referral());
     }
     Ok(candidates
         .into_iter()
@@ -137,9 +139,7 @@ pub async fn bind_employer(
         return if current == id {
             Ok(())
         } else {
-            Err(Problem::conflict(
-                "A inscrição do empregador pertence a outra empresa.",
-            ))
+            Err(Problem::referral())
         };
     }
     let previous: Option<String> =
@@ -201,9 +201,7 @@ pub async fn ensure_establishment(
         return if owner == id {
             Ok(site)
         } else {
-            Err(Problem::conflict(
-                "O estabelecimento pertence a outra empresa.",
-            ))
+            Err(Problem::referral())
         };
     }
     Ok(sqlx::query_scalar(
@@ -217,11 +215,11 @@ pub async fn ensure_establishment(
 }
 
 pub async fn save_company(pool: &PgPool, who: &Principal, edit: CompanyEdit) -> Result<Company> {
+    let mut tx = begin_authorized(pool, who).await?;
     match edit.id {
-        Some(id) => who.company(pool, "registry.write", id).await?,
-        None => who.global(pool, "companies.create").await?,
+        Some(id) => who.company_tx(&mut tx, "registry.write", id).await?,
+        None => who.global_tx(&mut tx, "companies.create").await?,
     }
-    let mut tx = begin(pool).await?;
     let id = match edit.id {
         Some(id) => {
             let updated = sqlx::query("UPDATE core.companies SET legal_name=$2 WHERE id=$1")
@@ -241,9 +239,7 @@ pub async fn save_company(pool: &PgPool, who: &Principal, edit: CompanyEdit) -> 
             .ok_or(Problem::input("Inscrição do empregador inválida."))?;
         let candidates = legacy_candidates(&mut tx, &reg).await?;
         if !candidates.is_empty() && !candidates.iter().any(|candidate| candidate.id == id) {
-            return Err(Problem::conflict(
-                "Selecione uma empresa existente para esta raiz.",
-            ));
+            return Err(Problem::referral());
         }
         bind_employer(&mut tx, id, &reg).await?;
     } else if edit.id.is_none() {
@@ -677,8 +673,6 @@ pub async fn apply_rows(
 }
 
 pub async fn save_worker(pool: &PgPool, who: &Principal, edit: WorkerEdit) -> Result<WorkerRecord> {
-    who.company(pool, "registry.write", edit.company_id).await?;
-    let edit_identity = who.has_global(pool, "people.identity").await?;
     let worker = validate(&edit.input).map_err(|issues| {
         Problem::input_owned(
             issues
@@ -688,7 +682,10 @@ pub async fn save_worker(pool: &PgPool, who: &Principal, edit: WorkerEdit) -> Re
                 .join(" "),
         )
     })?;
-    let mut tx = begin(pool).await?;
+    let mut tx = begin_authorized(pool, who).await?;
+    who.company_tx(&mut tx, "registry.write", edit.company_id)
+        .await?;
+    let edit_identity = who.has_global_tx(&mut tx, "people.identity").await?;
     if company_id(&mut tx, &worker.employer).await? != Some(edit.company_id) {
         return Err(Problem::input(
             "Selecione uma empresa com inscrição correspondente.",
@@ -707,9 +704,7 @@ pub async fn save_worker(pool: &PgPool, who: &Principal, edit: WorkerEdit) -> Re
             .fetch_one(&mut *tx)
             .await?;
             if !linked {
-                return Err(Problem::conflict(
-                    "A identidade precisa ser revisada por uma pessoa autorizada.",
-                ));
+                return Err(Problem::referral());
             }
         }
     }
@@ -738,10 +733,10 @@ pub async fn save_worker(pool: &PgPool, who: &Principal, edit: WorkerEdit) -> Re
             ));
         }
         if existing_person.is_some_and(|p| p != owner) {
-            return Err(Problem::conflict("O CPF pertence a outra pessoa."));
+            return Err(Problem::referral());
         }
         if !edit_identity && existing_person != Some(owner) {
-            return Err(auth::Error::Denied.into());
+            return Err(Problem::referral());
         }
         Some(owner)
     } else {
@@ -811,7 +806,6 @@ fn person_record(row: PersonRow) -> Person {
 }
 
 pub async fn save_person(pool: &PgPool, who: &Principal, edit: PersonEdit) -> Result<Person> {
-    who.global(pool, "people.identity").await?;
     let cpf = IdentifierKind::Cpf
         .normalize(&edit.cpf)
         .ok_or(Problem::input("Informe um CPF válido."))?;
@@ -832,7 +826,8 @@ pub async fn save_person(pool: &PgPool, who: &Principal, edit: PersonEdit) -> Re
         .filter(|value| !value.is_empty())
         .map(|value| date(value).ok_or(Problem::input("Informe uma data de nascimento válida.")))
         .transpose()?;
-    let mut tx = begin(pool).await?;
+    let mut tx = begin_authorized(pool, who).await?;
+    who.global_tx(&mut tx, "people.identity").await?;
     let row = if let Some(id) = edit.id {
         sqlx::query_as::<_, PersonRow>(
             "UPDATE core.people SET name=$3,birth_date=$4,manually_confirmed=true,

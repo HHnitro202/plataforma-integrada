@@ -39,7 +39,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"], option
 wasm-bindgen = { version = "0.2", optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"], optional = true }
-web-sys = { version = "0.3", features = ["Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "File", "FileList", "FormData", "HtmlFormElement", "HtmlSelectElement", "HtmlAnchorElement", "Url"], optional = true }
+web-sys = { version = "0.3", features = ["Document", "HtmlDocument", "Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "File", "FileList", "FormData", "HtmlFormElement", "HtmlSelectElement", "HtmlAnchorElement", "Url"], optional = true }
 rust_xlsxwriter = { version = "0.104", default-features = false, optional = true }
 
 [dev-dependencies]

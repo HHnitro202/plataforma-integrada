@@ -20,6 +20,18 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
     let id = Uuid::new_v4();
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
+    if path == "/health/ready"
+        && [
+            "x-platform-proxy-proof",
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "forwarded",
+        ]
+        .iter()
+        .any(|key| request.headers().contains_key(*key))
+    {
+        return Error::Denied.into_response();
+    }
     if matches!(method, Method::GET | Method::HEAD)
         && (matches!(path.as_str(), "/health/live" | "/health/ready")
             || path.starts_with("/pkg/") && !path.contains("..") && !path.contains('%'))
@@ -40,12 +52,20 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
         }
         return secure(Error::Session.into_response(), id);
     }
+    let account_form = method == Method::POST
+        && matches!(
+            path.as_str(),
+            "/sair" | "/conta/senha" | "/conta/sessoes" | "/administracao/usuarios"
+        );
+    let dashboard_read = method == Method::POST && path == "/api/platform-status";
     if !matches!(method, Method::GET | Method::HEAD) {
         let origin = single(request.headers(), header::ORIGIN.as_str());
         let fetch_site = single(request.headers(), "sec-fetch-site");
         if origin != Some(service.origin.as_str())
             || fetch_site.is_some_and(|value| value != "same-origin")
             || (!entry
+                && !account_form
+                && !dashboard_read
                 && !who
                     .as_ref()
                     .is_some_and(|who| session::csrf(request.headers(), who)))

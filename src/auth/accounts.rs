@@ -48,18 +48,28 @@ fn normalized(login: &str) -> Option<String> {
 }
 
 async fn limit(pool: &PgPool, action: &str, account: &str, source: std::net::IpAddr) -> Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::auth::transaction::begin(pool).await?;
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())/60)::bigint")
             .fetch_one(&mut *tx)
             .await?;
+    limit_in_window(tx, action, account, source, now).await
+}
+
+async fn limit_in_window(
+    mut tx: Transaction<'_, Postgres>,
+    action: &str,
+    account: &str,
+    source: std::net::IpAddr,
+    now: i64,
+) -> Result<()> {
     let buckets = [
-        (format!("{action}:global"), 60),
         (format!("{action}:source:{source}"), 25),
         (
             format!("{action}:account:{account}"),
             if action == "activation" { 25 } else { 8 },
         ),
+        (format!("{action}:global"), 60),
     ];
     let mut allowed = true;
     for (key, cap) in buckets {
@@ -78,12 +88,16 @@ async fn limit(pool: &PgPool, action: &str, account: &str, source: std::net::IpA
             break;
         }
     }
+    if !allowed {
+        tx.rollback().await?;
+        return Err(Error::Busy);
+    }
     sqlx::query("DELETE FROM auth.rate_limits WHERE window_start<$1")
         .bind(now - 20)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    allowed.then_some(()).ok_or(Error::Busy)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -112,16 +126,41 @@ async fn login(
         .as_ref()
         .and_then(|(_, _, hash)| hash.clone())
         .unwrap_or_else(|| DUMMY.into());
-    let verified = crypto::verify(service.slots.clone(), form.password, phc).await?;
+    let verified =
+        crypto::verify(service.slots.clone(), form.password.clone(), phc.clone()).await?;
     let Some((user, version, Some(_))) = account.filter(|_| verified) else {
         audit_denial(&service.pool, None, entry.request, "login", "failure").await;
         return Ok(pages::login_failed(&form.csrf));
     };
-    let mut tx = service.pool.begin().await?;
+    let upgrade = if crypto::needs_rehash(&phc) {
+        Some(crypto::new_hash(service.slots.clone(), form.password).await?)
+    } else {
+        None
+    };
+    let mut tx = super::transaction::begin(&service.pool).await?;
+    super::transaction::lock_subjects(
+        &mut tx,
+        &[
+            Some(user),
+            old.as_ref().map(|Extension(principal)| principal.user_id),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>(),
+    )
+    .await?;
     let active: Option<Uuid> = sqlx::query_scalar("SELECT id FROM auth.users WHERE id=$1 AND credential_version=$2 AND disabled_at IS NULL FOR UPDATE")
         .bind(user).bind(version).fetch_optional(&mut *tx).await?;
     if active.is_none() {
         return Err(Error::Authentication);
+    }
+    if let Some(hash) = upgrade {
+        sqlx::query("UPDATE auth.users SET password_phc=$2 WHERE id=$1 AND password_phc=$3")
+            .bind(user)
+            .bind(hash)
+            .bind(phc)
+            .execute(&mut *tx)
+            .await?;
     }
     let mut response = Redirect::to("/").into_response();
     if let Some(Extension(who)) = old {
@@ -142,11 +181,19 @@ async fn login(
     Ok(response)
 }
 
+#[derive(Deserialize)]
+struct Logout {
+    csrf: String,
+}
+
 async fn logout(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Form(form): Form<Logout>,
 ) -> Result<Response> {
-    let mut tx = service.pool.begin().await?;
+    session::require_form_csrf(&form.csrf, &who)?;
+    let mut tx = super::transaction::begin(&service.pool).await?;
+    who.guard(&mut tx, None).await?;
     revoke(&mut tx, who.user_id, Some(who.session_id)).await?;
     audit_change(&mut tx, &who, "logout", "session", None, None, None).await?;
     tx.commit().await?;
@@ -170,6 +217,7 @@ async fn revoke(tx: &mut Transaction<'_, Postgres>, user: Uuid, id: Option<Uuid>
 
 #[derive(Deserialize)]
 struct PasswordChange {
+    csrf: String,
     current: String,
     password: String,
 }
@@ -180,6 +228,7 @@ async fn change_password(
     Extension(entry): Extension<Entry>,
     Form(form): Form<PasswordChange>,
 ) -> Result<Response> {
+    session::require_form_csrf(&form.csrf, &who)?;
     limit(
         &service.pool,
         "password",
@@ -201,7 +250,8 @@ async fn change_password(
         return Err(Error::Authentication);
     }
     let hash = crypto::new_hash(service.slots.clone(), form.password).await?;
-    let mut tx = service.pool.begin().await?;
+    let mut tx = super::transaction::begin(&service.pool).await?;
+    who.guard(&mut tx, None).await?;
     let updated: Option<i64> = sqlx::query_scalar(
         "UPDATE auth.users SET password_phc=$3,credential_version=credential_version+1
       WHERE id=$1 AND credential_version=$2 AND disabled_at IS NULL RETURNING credential_version",
@@ -265,7 +315,8 @@ async fn activate(
     .await?
     .ok_or(Error::Authentication)?;
     let hash = crypto::new_hash(service.slots.clone(), form.password).await?;
-    let mut tx = service.pool.begin().await?;
+    let mut tx = super::transaction::begin(&service.pool).await?;
+    super::transaction::lock_subjects(&mut tx, &[user]).await?;
     let locked: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM auth.users WHERE id=$1 AND disabled_at IS NULL FOR UPDATE",
     )
@@ -344,6 +395,7 @@ async fn challenge(
 
 #[derive(Deserialize)]
 struct Revocation {
+    csrf: String,
     session: String,
 }
 async fn revoke_session(
@@ -351,11 +403,13 @@ async fn revoke_session(
     Extension(who): Extension<Principal>,
     Form(input): Form<Revocation>,
 ) -> Result<Response> {
+    session::require_form_csrf(&input.csrf, &who)?;
     let session = (input.session != "all")
         .then(|| Uuid::parse_str(&input.session))
         .transpose()
         .map_err(|_| Error::Input)?;
-    let mut tx = service.pool.begin().await?;
+    let mut tx = super::transaction::begin(&service.pool).await?;
+    who.guard(&mut tx, None).await?;
     revoke(&mut tx, who.user_id, session).await?;
     audit_change(
         &mut tx,
@@ -369,4 +423,103 @@ async fn revoke_session(
     .await?;
     tx.commit().await?;
     Ok(Redirect::to("/conta/sessoes").into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::IpAddr, sync::Arc};
+
+    async fn admit(
+        pool: &PgPool,
+        action: &str,
+        account: &str,
+        address: IpAddr,
+        window: i64,
+    ) -> Result<()> {
+        limit_in_window(
+            crate::auth::transaction::begin(pool).await?,
+            action,
+            account,
+            address,
+            window,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable migrated PostgreSQL database"]
+    async fn concurrent_account_limit_preserves_other_users_source_budget() {
+        let pool = PgPool::connect(&std::env::var("AUTH_TEST_URL").unwrap())
+            .await
+            .unwrap();
+        let window: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())/60)::bigint")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let action = format!("rate-test-{}", Uuid::new_v4());
+        let source: IpAddr = "192.0.2.1".parse().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(17));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let pool = pool.clone();
+            let action = action.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                admit(&pool, &action, "first", source, window).await
+            }));
+        }
+        barrier.wait().await;
+        let mut allowed = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(()) => allowed += 1,
+                Err(Error::Busy) => {}
+                Err(error) => panic!("unexpected limiter result: {error:?}"),
+            }
+        }
+        assert_eq!(allowed, 8);
+        for _ in 0..8 {
+            admit(&pool, &action, "second", source, window)
+                .await
+                .unwrap();
+        }
+        for _ in 0..8 {
+            admit(&pool, &action, "third", source, window)
+                .await
+                .unwrap();
+        }
+        admit(&pool, &action, "fourth", source, window)
+            .await
+            .unwrap();
+        assert!(matches!(
+            admit(&pool, &action, "fourth", source, window).await,
+            Err(Error::Busy)
+        ));
+        admit(
+            &pool,
+            &action,
+            "fourth",
+            "192.0.2.2".parse().unwrap(),
+            window,
+        )
+        .await
+        .unwrap();
+        let counts: Vec<i32> = sqlx::query_scalar(
+            "SELECT attempts FROM auth.rate_limits WHERE window_start=$1 AND bucket=ANY($2)
+             ORDER BY attempts",
+        )
+        .bind(window)
+        .bind(vec![
+            crypto::digest(&format!("{action}:source:{source}")),
+            crypto::digest(&format!("{action}:account:fourth")),
+            crypto::digest(&format!("{action}:global")),
+        ])
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, vec![2, 25, 26]);
+    }
 }

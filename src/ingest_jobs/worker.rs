@@ -41,7 +41,12 @@ pub(super) async fn available(pool: &PgPool, config: &Config) -> sqlx::Result<bo
     .await
 }
 
-pub async fn run(pool: PgPool, config: Config, once: bool) -> Result<()> {
+pub async fn run(pool: PgPool, mut config: Config, once: bool) -> Result<()> {
+    config.worker_scratch = Some(
+        config
+            .store
+            .worker_scratch(config.worker_scratch.as_deref())?,
+    );
     if once {
         let mut conn = pool.acquire().await?;
         conn.close_on_drop();
@@ -292,11 +297,14 @@ async fn import(
     let local_id = job.local_id.clone();
     let known = job.source_bytes.zip(job.source_hash.clone());
     let from_directory = known.is_none();
+    let scratch = config
+        .worker_scratch
+        .clone()
+        .expect("worker scratch is initialized");
+    let snapshot_dir = scratch.clone();
     let source = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let snapshot = if let Some(known) = known {
-            let observed = storage::fingerprint(store.read(object)?, limit)?;
-            anyhow::ensure!(observed == known, "source_changed");
             known
         } else {
             let local_id = local_id.context("missing local source")?;
@@ -312,7 +320,9 @@ async fn import(
                 limit,
             )?
         };
-        Ok::<_, anyhow::Error>((store.read(object)?, snapshot))
+        let verified =
+            storage::verified_snapshot(store.read(object)?, limit, &snapshot, &snapshot_dir)?;
+        Ok::<_, anyhow::Error>((verified, snapshot))
     });
     let source = if from_directory {
         tokio::time::timeout(Duration::from_secs(120), source)
@@ -332,7 +342,6 @@ async fn import(
             .map_err(|_| AttemptError::database())?;
         *database += at.elapsed();
     }
-    let scratch = config.store.root.clone();
     let cadastral_only = job.cadastral_only;
     let (send, mut receive) = mpsc::channel::<(Vec<SourceDocument>, Progress)>(2);
     let parse = tokio::task::spawn_blocking(move || {

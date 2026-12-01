@@ -21,6 +21,7 @@ use std::{path::PathBuf, sync::Arc};
 pub struct Config {
     store: Arc<storage::Storage>,
     local: Option<PathBuf>,
+    worker_scratch: Option<PathBuf>,
     local_snapshots: Arc<tokio::sync::Semaphore>,
     max_bytes: u64,
     retained_budget: u64,
@@ -83,8 +84,9 @@ impl Config {
             budget <= i64::MAX as u64,
             "ESOCIAL_JOB_STORAGE_BYTES exceeds supported storage size"
         );
-        // Every slot reserves two additional raw-file allowances for local staging/recovery.
-        let scratch = concurrency * (SCRATCH_BYTES_PER_WORKER + max_bytes);
+        // Account for a verified disk snapshot and any local staging/recovery
+        // alongside the existing bounded nested ZIP spill.
+        let scratch = concurrency * (SCRATCH_BYTES_PER_WORKER + 2 * max_bytes);
         let retained_budget = budget
             .checked_sub(scratch)
             .context("Storage quota is too small for worker scratch space")?;
@@ -93,14 +95,22 @@ impl Config {
             "Storage quota must retain at least one maximum-size source"
         );
         let configured_site = crate::config::setting("LEPTOS_SITE_ROOT")?;
-        let store = storage::Storage::open(root.clone(), site_root.or(configured_site.as_deref()))
-            .with_context(|| format!("Cannot initialize managed eSocial storage at {}. Provision a writable private directory (0700) owned by the service user or set ESOCIAL_STORAGE_DIR", root.display()))?;
+        let shared = match crate::config::setting("ESOCIAL_STORAGE_SHARED")?.as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            _ => anyhow::bail!("ESOCIAL_STORAGE_SHARED must be 0 or 1"),
+        };
+        let store = storage::Storage::open(root.clone(), site_root.or(configured_site.as_deref()), shared)
+            .with_context(|| format!("Cannot initialize managed eSocial storage at {}. Provision mode 0700 for one service identity or mode 2770 for the dedicated service group", root.display()))?;
         let local = crate::config::setting("ESOCIAL_IMPORT_DIR")?
             .filter(|value| !value.trim().is_empty())
             .map(PathBuf::from);
         Ok(Self {
             store: Arc::new(store),
             local,
+            worker_scratch: crate::config::setting("ESOCIAL_WORKER_SCRATCH_DIR")?
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from),
             local_snapshots: Arc::new(tokio::sync::Semaphore::new(1)),
             max_bytes,
             retained_budget,

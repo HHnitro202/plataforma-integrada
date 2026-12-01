@@ -37,7 +37,7 @@ The final transaction publishes event documents and successful source ordinals t
 
 Managed storage reserves space for accepted files and worker scratch. A cluster-wide advisory lock serializes authorizations against the aggregate reservation budget. Local staging uses one locked path per job so interruptions do not allocate new partial snapshots for the same job. Per-file expansion, directory allocations, entry count, nesting, XML tree size and the worker-to-database channel all have explicit bounds.
 
-The unified development command `cargo leptos watch` starts the existing worker alongside the web server. Managed storage defaults to `./storage/esocial` in development and `/var/lib/platform/esocial` in production. Both defaults are private local paths outside fixtures and served assets. Production systemd units provision the state directory and bring up the separate worker automatically. Each active worker slot registers its canonical storage root with a PostgreSQL session lock. Readiness reports database, storage and processor status separately. The optional source directory is opened on demand and is independent of browser intake and readiness.
+The unified development command `cargo leptos watch` starts the existing worker alongside the web server. Managed storage defaults to `./storage/esocial` in development and `/var/lib/platform/esocial` in production. Both defaults are restricted local paths outside fixtures and served assets. Production uses separate service users and a shared retained-file group. The worker has a private, disk-backed scratch directory. See [Phase 2.2](identity-phase22.md) for credentials, permissions and deployment requirements. Each active worker slot registers its canonical storage root with a PostgreSQL session lock. Readiness reports database, storage and processor status separately. The optional source directory is opened on demand and is independent of browser intake and readiness.
 
 ## Decision 004 — Cross-import remuneration reconciliation
 
@@ -98,4 +98,4 @@ The Axum application resolves opaque PostgreSQL sessions before dispatching prot
 
 Migration 0011 introduces accounts, role templates, company assignments, credential versions, expiring revocable sessions, short-lived token challenges, throttling and an append-only audit ledger. Registry and rubric previews use the authenticated user and session. Import drafts retain those two identities in the existing batch table. Processing still uses the established PostgreSQL queue.
 
-Do not open office access after this milestone. Administrator MFA, lease and record-version enforcement, publication-time grant checks and the full concurrent-user acceptance tests remain rollout gates.
+Do not open office access after this milestone. Lease and record-version enforcement, publication-time grant checks and the full concurrent-user acceptance tests remain rollout gates.

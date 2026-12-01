@@ -92,6 +92,7 @@ pub struct Observation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preview {
     pub id: String,
+    pub revision: u64,
     pub rows: Vec<PreviewRow>,
 }
 

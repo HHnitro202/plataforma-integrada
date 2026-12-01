@@ -318,12 +318,13 @@ async fn upload(
 
     let id = Uuid::new_v4();
     let draft = Draft::from_workbook(rows, hash.clone());
-    let plan = review::plan(&mut *state.pool.acquire().await?, &draft).await?;
-    who.global(&state.pool, "people.identity").await?;
+    let mut tx = repository::begin_authorized(&state.pool, &who).await?;
+    let plan = review::plan(&mut tx, &draft).await?;
+    who.global_tx(&mut tx, "people.identity").await?;
     review::check_scope(
         &plan.review,
-        &who.scope(&state.pool, "registry.write").await?,
-        who.has_global(&state.pool, "companies.create").await?,
+        &who.scope_tx(&mut tx, "registry.write").await?,
+        who.has_global_tx(&mut tx, "companies.create").await?,
     )?;
     let expires = Instant::now() + TTL;
     let pending = Pending {
@@ -387,12 +388,13 @@ async fn update(
     let pending = current(&mut entry)?;
     revision(pending, edit.revision)?;
     let draft = pending.draft.edit(edit)?;
-    let plan = review::plan(&mut *state.pool.acquire().await?, &draft).await?;
-    who.global(&state.pool, "people.identity").await?;
+    let mut tx = repository::begin_authorized(&state.pool, &who).await?;
+    let plan = review::plan(&mut tx, &draft).await?;
+    who.global_tx(&mut tx, "people.identity").await?;
     review::check_scope(
         &plan.review,
-        &who.scope(&state.pool, "registry.write").await?,
-        who.has_global(&state.pool, "companies.create").await?,
+        &who.scope_tx(&mut tx, "registry.write").await?,
+        who.has_global_tx(&mut tx, "companies.create").await?,
     )?;
     pending.draft = draft;
     pending.fingerprint = plan.fingerprint;
@@ -444,14 +446,14 @@ async fn cancel(
     let entry = state.pending(who.owner(), id)?;
     let mut entry = entry.lock().await;
     let pending = current(&mut entry)?;
-    let plan = review::plan(&mut *state.pool.acquire().await?, &pending.draft).await?;
-    who.global(&state.pool, "people.identity").await?;
+    let mut tx = repository::begin_authorized(&state.pool, &who).await?;
+    let plan = review::plan(&mut tx, &pending.draft).await?;
+    who.global_tx(&mut tx, "people.identity").await?;
     review::check_scope(
         &plan.review,
-        &who.scope(&state.pool, "registry.write").await?,
-        who.has_global(&state.pool, "companies.create").await?,
+        &who.scope_tx(&mut tx, "registry.write").await?,
+        who.has_global_tx(&mut tx, "companies.create").await?,
     )?;
-    let mut tx = state.pool.begin().await?;
     review::audit(
         &mut tx,
         id,
@@ -478,6 +480,9 @@ async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const IDENTITY_REFERRAL: &str =
+    "Encaminhe os dados para revisão com um administrador de cadastros.";
+
 struct Problem(StatusCode, String);
 impl Problem {
     fn input(message: &str) -> Self {
@@ -488,6 +493,9 @@ impl Problem {
     }
     fn conflict(message: &str) -> Self {
         Self(StatusCode::CONFLICT, message.into())
+    }
+    fn referral() -> Self {
+        Self::conflict(IDENTITY_REFERRAL)
     }
     fn missing(message: &str) -> Self {
         Self(StatusCode::NOT_FOUND, message.into())
@@ -513,6 +521,9 @@ impl Problem {
 }
 impl From<sqlx::Error> for Problem {
     fn from(error: sqlx::Error) -> Self {
+        if let Some((status, message)) = crate::auth::mutation_error(&error) {
+            return Self(status, message.into());
+        }
         if let sqlx::Error::Database(error) = error {
             if matches!(error.code().as_deref(), Some("23505" | "23514" | "23503")) {
                 return Self::conflict(
@@ -532,6 +543,11 @@ impl IntoResponse for Problem {
 impl From<auth::Error> for Problem {
     fn from(error: auth::Error) -> Self {
         match error {
+            auth::Error::Database(error) => error.into(),
+            auth::Error::Session => Self(
+                StatusCode::UNAUTHORIZED,
+                "Sua sessão terminou. Entre novamente para continuar.".into(),
+            ),
             auth::Error::Denied => Self(
                 StatusCode::FORBIDDEN,
                 "Você não tem acesso a este registro.".into(),

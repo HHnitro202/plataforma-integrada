@@ -20,8 +20,9 @@ pub async fn reserve(
     local: Option<&str>,
     size: u64,
     budget: u64,
-) -> Result<bool> {
-    let mut tx = pool.begin().await?;
+) -> crate::auth::Result<bool> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(QUOTA_LOCK)
         .execute(&mut *tx)
@@ -48,8 +49,9 @@ pub async fn finish_upload(
     id: Uuid,
     source: (i64, String),
     who: &Principal,
-) -> Result<bool> {
-    let mut tx = pool.begin().await?;
+) -> crate::auth::Result<bool> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
     let queued = enqueue(&mut tx, id, Some(source)).await?;
     if queued {
         audit_enqueue(&mut tx, who, id, "submit_upload").await?;
@@ -148,7 +150,7 @@ pub async fn candidates(
     sqlx::query_as(
         "SELECT q.id, (i.source_bytes IS NULL OR i.source_hash IS NULL)
         FROM jobs.queue q JOIN esocial.archive_imports i ON i.job_id=q.id
-        WHERE q.kind IN ($2,$3) AND q.status='queued' AND
+        WHERE q.kind IN ($2,$3) AND q.status='queued' AND EXISTS (SELECT FROM jobs.legacy_publication_approvals a WHERE a.job_id=q.id AND a.source_hash=i.source_hash) AND
         (i.state='running' OR (i.state='queued' AND i.available_at<=now()))
         AND ($1 OR (i.source_bytes IS NOT NULL AND i.source_hash IS NOT NULL))
         ORDER BY q.id LIMIT 32",
@@ -165,7 +167,7 @@ pub async fn claim(conn: &mut PgConnection, job_id: i64) -> Result<Option<Job>> 
     let job=sqlx::query_as::<_,Job>("UPDATE esocial.archive_imports SET state='running',
         attempts=attempts+1,started_at=now(),finished_at=NULL,error_code=NULL,entries=0,xml_documents=0,nested_archives=0,
         remuneration_events=0,new_event_documents=0,expanded_bytes=0,worker_ms=0,db_ms=0
-        WHERE job_id=$1 AND attempts<max_attempts AND (state='running' OR (state='queued' AND available_at<=now()))
+        WHERE job_id=$1 AND EXISTS (SELECT FROM jobs.legacy_publication_approvals a WHERE a.job_id=$1 AND a.source_hash=archive_imports.source_hash) AND attempts<max_attempts AND (state='running' OR (state='queued' AND available_at<=now()))
         RETURNING id,job_id,local_id,source_bytes,reserved_bytes,source_hash,attempts,max_attempts,retained_source_id,cadastral_only")
         .bind(job_id).fetch_optional(&mut *tx).await?;
     if let Some(job) = &job {
@@ -175,7 +177,7 @@ pub async fn claim(conn: &mut PgConnection, job_id: i64) -> Result<Option<Job>> 
             .await?;
     } else {
         let ended=sqlx::query("UPDATE esocial.archive_imports SET state='failed',finished_at=now(),error_code='interrupted'
-            WHERE job_id=$1 AND state='running' AND attempts>=max_attempts").bind(job_id).execute(&mut *tx).await?;
+            WHERE job_id=$1 AND EXISTS (SELECT FROM jobs.legacy_publication_approvals a WHERE a.job_id=$1 AND a.source_hash=archive_imports.source_hash) AND state='running' AND attempts>=max_attempts").bind(job_id).execute(&mut *tx).await?;
         if ended.rows_affected() != 0 {
             finish_queue(&mut tx, job_id).await?;
         }
@@ -228,12 +230,50 @@ async fn persist_progress(conn: &mut PgConnection, id: Uuid, p: Progress) -> Res
     Ok(())
 }
 
+async fn hold_without_approval(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    job: &Job,
+) -> Result<bool> {
+    let approval: Option<i64> = sqlx::query_scalar("SELECT jobs.lock_legacy_approval($1,$2)")
+        .bind(job.job_id)
+        .bind(&job.source_hash)
+        .fetch_one(&mut **tx)
+        .await?;
+    if approval.is_some() {
+        return Ok(false);
+    }
+    put_on_hold(tx, job).await?;
+
+    Ok(true)
+}
+
+async fn put_on_hold(tx: &mut sqlx::Transaction<'_, Postgres>, job: &Job) -> Result<()> {
+    sqlx::query(
+        "UPDATE esocial.archive_imports SET state='queued',attempts=greatest(0,attempts-1)
+        WHERE id=$1 AND state='running'",
+    )
+    .bind(job.id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub async fn complete(
     conn: &mut PgConnection,
     job: &Job,
     progress: Progress,
 ) -> anyhow::Result<u64> {
     let mut tx = conn.begin().await?;
+    let approved: bool = sqlx::query_scalar("SELECT jobs.begin_legacy_publication($1,$2)")
+        .bind(job.job_id)
+        .bind(&job.source_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !approved {
+        put_on_hold(&mut tx, job).await?;
+        tx.commit().await?;
+        return Ok(0);
+    }
     let inserted = if job.cadastral_only {
         0
     } else {
@@ -305,6 +345,10 @@ async fn finish_queue(conn: &mut PgConnection, job: i64) -> Result<()> {
 
 pub async fn fail(conn: &mut PgConnection, job: &Job, code: &str, retry: bool) -> Result<()> {
     let mut tx = conn.begin().await?;
+    if hold_without_approval(&mut tx, job).await? {
+        return tx.commit().await;
+    }
+
     if retry && job.attempts < job.max_attempts {
         sqlx::query(
             "UPDATE esocial.archive_imports SET state='queued',error_code=$2,
@@ -325,8 +369,13 @@ pub async fn fail(conn: &mut PgConnection, job: &Job, code: &str, retry: bool) -
     tx.commit().await
 }
 
-pub async fn retry(pool: &PgPool, id: Uuid, who: &Principal) -> Result<bool> {
-    let mut tx = pool.begin().await?;
+pub async fn retry(pool: &PgPool, id: Uuid, who: &Principal) -> crate::auth::Result<bool> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
+    let scope = who.scope_tx(&mut tx, "imports.submit").await?;
+    if scope.is_empty() || !job_access(&mut *tx, id, who.user_id, &scope, true).await? {
+        return Err(crate::auth::Error::Denied);
+    }
     let job: Option<i64> = sqlx::query_scalar(
         "UPDATE esocial.archive_imports SET state='queued',
         available_at=now(),finished_at=NULL,max_attempts=attempts+3 WHERE id=$1 AND state='failed'
@@ -338,7 +387,7 @@ pub async fn retry(pool: &PgPool, id: Uuid, who: &Principal) -> Result<bool> {
     let Some(job) = job else {
         return Ok(false);
     };
-    sqlx::query("UPDATE jobs.queue SET status='queued',completed_at=NULL WHERE id=$1")
+    sqlx::query("SELECT jobs.requeue_failed_archive($1)")
         .bind(job)
         .execute(&mut *tx)
         .await?;
@@ -366,7 +415,9 @@ pub async fn history(
         'id',id, 'source',source, 'state',state, 'source_bytes',source_bytes,
         'created_at',created_at, 'finished_at',finished_at,
         'next_attempt',CASE WHEN state='queued' AND attempts>0 THEN available_at END,
-        'attempts',attempts,'max_attempts',max_attempts,'error_code',error_code,
+        'attempts',attempts,'max_attempts',max_attempts,'error_code',
+        CASE WHEN i.state='queued' AND NOT EXISTS (SELECT FROM jobs.legacy_publication_approvals a
+            WHERE a.job_id=i.job_id AND a.source_hash=i.source_hash) THEN 'waiting_authorization' ELSE error_code END,
         'entries',entries,'xml_documents',xml_documents,'nested_archives',nested_archives,
         'remuneration_events',remuneration_events,'new_event_documents',new_event_documents,
         'expanded_bytes',expanded_bytes,'worker_ms',worker_ms,'db_ms',db_ms,
@@ -438,8 +489,13 @@ pub async fn reprocess(
     expected: Uuid,
     cadastral_only: bool,
     who: &Principal,
-) -> Result<bool> {
-    let mut tx = pool.begin().await?;
+) -> crate::auth::Result<bool> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
+    let scope = who.scope_tx(&mut tx, "imports.replay").await?;
+    if scope.is_empty() || !job_access(&mut *tx, parent, who.user_id, &scope, false).await? {
+        return Err(crate::auth::Error::Denied);
+    }
     let inserted = sqlx::query("INSERT INTO esocial.archive_imports
         (id,source,local_id,reserved_bytes,state,source_bytes,source_hash,reprocess_of,retained_source_id,cadastral_only)
         SELECT $1,source,local_id,0,'queued',source_bytes,source_hash,id,$3,$4
@@ -482,8 +538,8 @@ pub async fn reprocess(
     Ok(true)
 }
 
-pub async fn job_access(
-    pool: &PgPool,
+pub async fn job_access<'e>(
+    pool: impl sqlx::PgExecutor<'e>,
     id: Uuid,
     user: Uuid,
     scope: &[i64],

@@ -256,17 +256,60 @@ async fn upload(
             }
             batches::Upload::Ready => {}
             batches::Upload::Write { transaction, bytes } => {
-                let store = config.store.clone();
-                tokio::task::spawn_blocking(move || store.remove(id))
-                    .await
-                    .map_err(|_| Problem::storage())?
-                    .map_err(|_| Problem::storage())?;
-                let (size, hash) =
-                    receive(request, boundary, config, id, bytes.min(config.max_bytes)).await?;
+                transaction.rollback().await?;
+                let scratch_directory = config.store.root.clone();
+                let scratch = tokio::task::spawn_blocking(move || {
+                    rustix::fs::open(
+                        scratch_directory,
+                        rustix::fs::OFlags::TMPFILE
+                            | rustix::fs::OFlags::RDWR
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                    )
+                })
+                .await
+                .map_err(|_| Problem::storage())?
+                .map_err(|_| Problem::storage())?;
+                let mut scratch = tokio::fs::File::from_std(scratch.into());
+                let (size, hash) = tokio::time::timeout(
+                    Duration::from_secs(30 * 60),
+                    multipart::stream_into(
+                        request.into_body(),
+                        &boundary,
+                        &mut scratch,
+                        bytes.min(config.max_bytes),
+                    ),
+                )
+                .await
+                .map_err(|_| Problem(StatusCode::REQUEST_TIMEOUT, "upload_timeout"))??;
                 if size as u64 != bytes {
                     return Err(Problem(StatusCode::UNPROCESSABLE_ENTITY, "source_changed"));
                 }
-                batches::stage(transaction, id, size, hash).await?;
+                match batches::start_upload(&state.pool, id, &who).await? {
+                    batches::Upload::Write { transaction, bytes } if bytes == size as u64 => {
+                        let store = config.store.clone();
+                        let staged = scratch.into_std().await;
+                        tokio::task::spawn_blocking(move || {
+                            use std::os::fd::AsRawFd;
+                            staged.set_permissions(store.retained_permissions())?;
+                            store.remove(id)?;
+                            rustix::fs::linkat(
+                                rustix::fs::CWD,
+                                format!("/proc/self/fd/{}", staged.as_raw_fd()),
+                                rustix::fs::CWD,
+                                store.name(id),
+                                rustix::fs::AtFlags::SYMLINK_FOLLOW,
+                            )?;
+                            store.sync()
+                        })
+                        .await
+                        .map_err(|_| Problem::storage())?
+                        .map_err(|_| Problem::storage())?;
+                        batches::stage(transaction, id, size, hash).await?;
+                    }
+                    batches::Upload::Ready => {}
+                    _ => return Err(Problem(StatusCode::CONFLICT, "batch_unavailable")),
+                }
             }
         }
         return Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"id":id}))));
@@ -569,7 +612,17 @@ impl Problem {
     }
 }
 impl From<sqlx::Error> for Problem {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(error: sqlx::Error) -> Self {
+        if let Some((status, _)) = crate::auth::mutation_error(&error) {
+            return Self(
+                status,
+                if status == StatusCode::CONFLICT {
+                    "write_conflict"
+                } else {
+                    "write_unconfirmed"
+                },
+            );
+        }
         Self(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable")
     }
 }
@@ -596,4 +649,16 @@ async fn check_job(
         return Err(Problem(StatusCode::FORBIDDEN, "job_access_denied"));
     }
     Ok(())
+}
+
+impl From<crate::auth::Error> for Problem {
+    fn from(error: crate::auth::Error) -> Self {
+        match error {
+            crate::auth::Error::Database(error) => error.into(),
+            crate::auth::Error::Denied | crate::auth::Error::Session => {
+                Self(StatusCode::FORBIDDEN, "access_required")
+            }
+            _ => Self::unavailable(),
+        }
+    }
 }

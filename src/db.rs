@@ -25,6 +25,20 @@ pub async fn connect() -> Result<PgPool> {
 
 pub fn connect_lazy() -> Result<PgPool> {
     pool_options()
+        .after_connect(|conn, _| Box::pin(async move {
+            let restricted: bool = sqlx::query_scalar(
+                "SELECT session_user='platform_app' AND current_user=session_user
+                    AND current_setting('server_version_num')::int >= 170000
+                    AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls)
+                 FROM pg_roles WHERE rolname=current_user",
+            ).fetch_one(conn).await?;
+            if !restricted {
+                return Err(sqlx::Error::Configuration(
+                    "The web service requires PostgreSQL 17+ and the restricted platform_app login".into(),
+                ));
+            }
+            Ok(())
+        }))
         .connect_lazy(&database_url()?)
         .context("Invalid PostgreSQL connection settings")
 }
@@ -64,4 +78,35 @@ pub(crate) async fn probe(pool: &PgPool) -> std::result::Result<Option<i64>, sql
              UPDATE jobs.queue q SET status='done', completed_at=now() FROM candidate c \
              WHERE q.id=c.id RETURNING q.id"
         ).fetch_optional(pool).await
+}
+
+pub async fn worker_connection() -> Result<PgPool> {
+    let url = if let Some(directory) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+        let path = std::path::PathBuf::from(directory).join("worker-database-url");
+        tokio::fs::read_to_string(path)
+            .await
+            .context("Cannot read the worker database credential")?
+    } else {
+        crate::config::setting("PLATFORM_WORKER_DATABASE_URL")?.context(
+            "Configure PLATFORM_WORKER_DATABASE_URL for the restricted platform_worker login",
+        )?
+    };
+    let pool = pool_options()
+        .connect(url.trim())
+        .await
+        .map_err(|_| anyhow::anyhow!("Worker PostgreSQL connection failed"))?;
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT session_user='platform_worker' AND current_user=session_user
+        AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls)
+        AND NOT has_schema_privilege(current_user,'auth','USAGE')
+        AND NOT has_schema_privilege(current_user,'audit','USAGE')
+        FROM pg_roles WHERE rolname=current_user",
+    )
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(
+        allowed,
+        "Worker requires the separate platform_worker role with no auth or audit access"
+    );
+    Ok(pool)
 }

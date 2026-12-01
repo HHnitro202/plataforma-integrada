@@ -304,10 +304,10 @@ mod browser {
     }
 
     pub(super) async fn preview(data: web_sys::FormData) -> Result<PayrollPreview, String> {
-        let request = Request::post(PREVIEW_ENDPOINT)
-            .header(REQUEST_HEADER, "1")
-            .body(data)
-            .map_err(|_| CONNECTION_ERROR.to_owned())?;
+        let request =
+            crate::csrf_header(Request::post(PREVIEW_ENDPOINT).header(REQUEST_HEADER, "1"))
+                .body(data)
+                .map_err(|_| CONNECTION_ERROR.to_owned())?;
         let response = request
             .send()
             .await

@@ -5,10 +5,12 @@ After=network-online.target
 
 [Service]
 Type=simple
-User=platform
-Group=platform
+User=platform-worker
+Group=platform-worker
+SupplementaryGroups=platform-esocial
 WorkingDirectory=/opt/platform
-EnvironmentFile=/etc/platform/runtime.env
+EnvironmentFile=-/etc/platform/worker.env
+LoadCredential=worker-database-url:/etc/platform/credentials/worker-database-url
 Environment=LEPTOS_ENV=PROD
 Environment=LEPTOS_SITE_ROOT=/opt/platform/site
 ExecStart=/opt/platform/platform-web --worker
@@ -18,7 +20,10 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-StateDirectory=platform/esocial
+ReadWritePaths=/var/lib/platform/esocial
+Environment=ESOCIAL_STORAGE_SHARED=1
+Environment=ESOCIAL_WORKER_SCRATCH_DIR=/var/lib/platform-worker/esocial-scratch
+StateDirectory=platform-worker
 StateDirectoryMode=0700
 UMask=0077
 

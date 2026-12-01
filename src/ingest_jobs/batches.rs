@@ -24,8 +24,9 @@ pub async fn create(
     files: Vec<FileSpec>,
     budget: u64,
     local: bool,
-) -> sqlx::Result<Option<Batch>> {
-    let mut tx = pool.begin().await?;
+) -> crate::auth::Result<Option<Batch>> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(QUOTA_LOCK)
         .execute(&mut *tx)
@@ -100,8 +101,9 @@ pub async fn start_upload(
     pool: &PgPool,
     id: Uuid,
     who: &Principal,
-) -> sqlx::Result<Upload<'static>> {
-    let mut tx = pool.begin().await?;
+) -> crate::auth::Result<Upload<'static>> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
     // The batch lock serializes staging, submit and cancellation for this selection.
     let Some(state) = sqlx::query_scalar::<_, String>("SELECT b.state FROM esocial.import_batches b
         JOIN esocial.archive_imports i ON i.batch_id=b.id WHERE i.id=$1 AND i.source='upload' AND b.owner_user=$2 AND b.owner_session=$3
@@ -148,8 +150,9 @@ pub async fn stage(
     tx.commit().await
 }
 
-pub async fn submit(pool: &PgPool, batch: Uuid, who: &Principal) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+pub async fn submit(pool: &PgPool, batch: Uuid, who: &Principal) -> crate::auth::Result<bool> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
     let state: Option<String> =
         sqlx::query_scalar("SELECT state FROM esocial.import_batches WHERE id=$1 AND owner_user=$2 AND owner_session=$3 AND touched_at>clock_timestamp()-interval '1 hour' FOR UPDATE")
             .bind(batch).bind(who.user_id).bind(who.session_id)
@@ -199,8 +202,9 @@ pub async fn cancel(
     pool: &PgPool,
     batch: Uuid,
     who: &Principal,
-) -> sqlx::Result<Option<Vec<Uuid>>> {
-    let mut tx = pool.begin().await?;
+) -> crate::auth::Result<Option<Vec<Uuid>>> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    who.maintenance_tx(&mut tx).await?;
     let changed = sqlx::query(
         "UPDATE esocial.import_batches SET state='cancelled' WHERE id=$1 AND owner_user=$2 AND owner_session=$3 AND state='draft'
           AND touched_at>clock_timestamp()-interval '1 hour'",

@@ -194,6 +194,8 @@ After migration, remove the temporary remote `platform_owner` rule from `pg_hba.
 
 ### Install services
 
+After independent approval, follow the [dedicated worker provisioning instructions](docs/identity-phase22.md) and install its root-only credential before running the installer.
+
 ```bash
 sudo install -d -m 0700 /etc/platform
 sudo install -m 0600 deploy/runtime.env.example /etc/platform/runtime.env
@@ -205,7 +207,7 @@ curl -fsS http://127.0.0.1:8080/health/live
 curl -fsS http://127.0.0.1:8080/health/ready
 ```
 
-The installer enables the web and import worker services at boot. Starting the web service also starts the worker. Both services run as `platform`, restart after failures, and use the private `/var/lib/platform/esocial` directory provisioned by systemd. The worker processes the existing PostgreSQL queue and stores original XML and ZIP uploads on the application host.
+The installer enables both services at boot. Starting the web service also starts the worker. The two services use separate OS users, a limited eSocial storage group and separate database logins. The worker processes the existing PostgreSQL queue and the web receives uploads on the application host.
 
 `/health/live` confirms the web process is serving requests. `/health/ready` returns JSON with separate `database`, `storage`, and `processor` states and uses HTTP 503 if any required component is unavailable. For details on startup failures, run `journalctl -u platform-web -u platform-worker -n 100`. The import screen gives users a short operational message. Optional source directories have no effect on readiness.
 
@@ -310,7 +312,7 @@ cargo test -p module-esocial --features registry-xlsx --locked private_registry_
 
 ## Persistent eSocial imports
 
-Apply migrations through `0008_esocial_workspace.sql` with the database-owner migration command. Stop any existing import workers before migrating. From the project root, start the development web app and its import processor together:
+Apply the current migrations with the database-owner migration command. Stop any existing import workers before migrating. From the project root, start the development web app and its import processor together:
 
 ```bash
 cargo leptos watch
@@ -320,7 +322,7 @@ The watcher starts the import processor with the web app. `cargo leptos watch --
 
 Development creates `./storage/esocial` locally with `0700` permissions and keeps it outside the private regression fixtures. The directory is ignored by Git. Set `ESOCIAL_STORAGE_DIR` in `.env` or the environment to override it. Relative paths resolve from the application's working directory. If earlier imports used another directory, keep that override to retain access to their source files. Stop any standalone development worker before starting the unified command. Point `ESOCIAL_IMPORT_DIR` at a separate read-only source directory if you need the server-file picker.
 
-Production uses `/var/lib/platform/esocial` by default. Install or update the services with `sudo bash deploy/install-app.sh`. To override the managed directory, set an absolute `ESOCIAL_STORAGE_DIR` in the shared runtime environment. Provision a `0700` directory owned by `platform:platform`, outside served assets and fixtures, on a local filesystem that supports hard links. If the path is outside the systemd state directory, add a `ReadWritePaths=` drop-in for that path to both units, reload systemd, and restart both services. Preserve the configured path and retained files when upgrading. Already submitted batches stay in PostgreSQL until the processor connects.
+Production uses `/var/lib/platform/esocial` for retained originals. Provision mode 2770 with group `platform-esocial` and a separate mode 0700 worker scratch directory as documented in [the publication boundary](docs/identity-phase22.md). To override the retained directory, set the same absolute path in both service configurations and update both units' `ReadWritePaths`. Preserve existing retained files and assess their ownership and group readability during a maintenance window.
 
 Browser upload is the default in both environments, with no source-directory setting required. Set `ESOCIAL_IMPORT_DIR` only if you want the optional **Pasta do servidor** picker. It can point to a mounted SMB or NFS directory. Give the service account read and traverse access and mount the source read-only where possible. Files selected from the source are copied into managed local storage. An unavailable source hides the picker without blocking browser uploads.
 
@@ -355,13 +357,13 @@ cargo run --bin platform-web --no-default-features --features ssr -- --check-bul
 
 For an isolated benchmark, enqueue a fixture through the upload endpoint, run the worker once under GNU `time -v`, and read the corresponding `esocial.archive_imports` row. `worker_ms` covers source preparation, indexing and database writes after claim. `db_ms` measures timed snapshot metadata, batch transactions and finalization. GNU time reports process peak resident memory. Keep all confidential fixtures on the local machine.
 
-To run the synthetic database test, set `INGEST_TEST_URL` to the runtime URL of an empty, migrated disposable database whose name starts with `ingestion_test`. Use a private temporary directory for `ESOCIAL_STORAGE_DIR`. The test covers submission without a competence, nested multi-period archives, events without competence, incomplete imports, cross-batch retifications, explicit recovery, and consultation without retained sources.
+To run the synthetic database test, set `INGEST_TEST_URL` to the runtime URL of an empty, migrated disposable database whose name starts with `ingestion_test`. Use a private temporary directory for `ESOCIAL_STORAGE_DIR`. Set `INGEST_TEST_OWNER` and `INGEST_TEST_WORKER` to the disposable owner and dedicated worker logins. The test covers submission without a competence, nested multi-period archives, events without competence, incomplete imports, cross-batch retifications, explicit recovery, and consultation without retained sources.
 
 ```bash
 cargo test -p platform-web --features ssr --locked --test ingest_jobs -- --ignored
 ```
 
-For the batch workspace integration test, point `WORKSPACE_TEST_URL` and `WORKSPACE_TEST_OWNER` at an empty, migrated disposable database whose name starts with `workspace_test`.
+For the batch workspace integration test, point `WORKSPACE_TEST_URL`, `WORKSPACE_TEST_OWNER` and `WORKSPACE_TEST_WORKER` at an empty, migrated disposable database whose name starts with `workspace_test`.
 
 ```bash
 cargo test -p platform-web --features ssr --locked --test workspace_http -- --ignored
@@ -369,7 +371,7 @@ cargo test -p platform-web --features ssr --locked --test workspace_http -- --ig
 
 ## Consultation of processed overtime
 
-Apply the migrations through `0009_shared_rubric_catalogs.sql` using the database-owner command. Open [Consulta de horas extras](http://127.0.0.1:8080/esocial/horas-extras/consulta), select a registered company and choose a competence interval. Selecting a company leaves both dates blank. **Período disponível** lists each calendar year with effective remuneration and, when there are several, **Todo o histórico**. Any interval of up to 60 competences can also be typed, including one that spans several years. Nothing is consulted until both endpoints form a valid interval. It can group by CPF or employment relationship and optionally filter by current employment status.
+Apply the current migrations using the database-owner command. Open [Consulta de horas extras](http://127.0.0.1:8080/esocial/horas-extras/consulta), select a registered company and choose a competence interval. Selecting a company leaves both dates blank. **Período disponível** lists each calendar year with effective remuneration and, when there are several, **Todo o histórico**. Any interval of up to 60 competences can also be typed, including one that spans several years. Nothing is consulted until both endpoints form a valid interval. It can group by CPF or employment relationship and optionally filter by current employment status.
 
 Use **Gerenciar catálogos e perfis** to register a payroll-system catalog, set profile inclusions and associate the selected catalog and profile with a company and validity interval. Several companies can share that definition set. The initial **Horas extras e reflexos** profile is available for configuration. End an old company association before starting an overlapping one. To preserve a definition's historical applicability, close its validity period and add a new version. Deactivation makes the definition unavailable in calculations.
 
@@ -401,3 +403,7 @@ cargo test -p platform-web --features ssr --locked --test consultation_http -- -
 ## Identity feature branch
 
 This worktree requires the loopback HTTPS proxy described in [Identity setup](docs/multi-user-identity.md). Start the app and existing development worker with `cargo leptos watch` after configuring the proxy proof and migrating an isolated database. Open the configured HTTPS origin. Keep office access restricted while later multi-user rollout gates remain open.
+
+## Identity remediation branch
+
+See [Phase 2.2 security boundaries](docs/identity-phase22.md) for transaction limits, migration 0013 and isolated worker provisioning. The [Phase 2.1 record](docs/identity-remediation.md) describes the earlier remediation and its scope. For a disposable combined development server, supply the web login in `DATABASE_URL` and the separately granted worker login in `PLATFORM_WORKER_DATABASE_URL`. Legacy jobs remain held until the database owner reviews and approves their retained source and digest.

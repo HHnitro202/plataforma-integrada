@@ -67,7 +67,7 @@ Expose separate statuses for waiting for editing, waiting for authorization, man
 
 ## Deployment gates and rollback
 
-The platform stays loopback-only. Before wider office access, require administrator TOTP enrollment with encrypted or isolated key custody, recovery codes stored as digests, code replay protection and reauthentication for sensitive actions. Add separate worker database privileges, publication-time scope checks and concurrent editing acceptance. Approve proxy, account recovery, sensitive audit access and retention policies. Benchmark authentication and rehearse backup and private storage restoration.
+The platform stays loopback-only. Require recent password authentication for sensitive administration. Add publication-time scope checks and concurrent editing acceptance. Approve proxy, account recovery, sensitive audit access and retention policies. Benchmark authentication and rehearse backup and private storage restoration.
 
 To roll back, keep ingress restricted and stop user mutations. Drain or suspend workers safely depending on the failure. Preserve additive schema and audit records. Use a reviewed compatible authenticated build or keep affected services disabled. Reverting to an unauthenticated binary must never leave it behind the office ingress. For a restored database, invalidate restored sessions and short-lived credentials before reopening restricted access.
 
@@ -96,9 +96,9 @@ https://localhost:8443 {
 
 Restrict the proxy's configuration and autosave paths to the service account. Never enable request-header logging for either process.
 
-### Administrator MFA design
+### Accepted local authentication model
 
-Before wider access, extend authentication with a short-lived pre-MFA challenge. An administrator receives a full session only after a verified second factor. Use an established TOTP library and the office-approved window. Store factor secrets with encrypted key custody and track the last accepted counter in PostgreSQL using an atomic update to reject reuse. Store only digests for one-use recovery codes. Audit enrollment, removal and recovery without storing any code or seed in the ledger. Revoke existing administrator sessions when factors change and require recent MFA for sensitive administration.
+The office accepts the residual risk of a stolen current password. The approved controls are administrator-managed local accounts, strong passwords, Argon2id, throttling, revocable PostgreSQL sessions, HTTPS and restricted network access. Protect console and password recovery channels. MFA and external identity services are outside the platform scope.
 
 ## Change inventory
 

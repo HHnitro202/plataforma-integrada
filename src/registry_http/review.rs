@@ -217,7 +217,7 @@ pub async fn plan(conn: &mut PgConnection, draft: &Draft) -> Result<Plan> {
                 add(
                     &mut display,
                     Field::EstablishmentNumber,
-                    "O estabelecimento está vinculado a outra empresa.",
+                    super::IDENTITY_REFERRAL,
                 );
             }
             let person = repo::person(conn, &worker.cpf).await?;
@@ -379,10 +379,10 @@ pub async fn confirm(
     source: &str,
     hash: &str,
 ) -> Result<Counts> {
-    let scope = who.scope(pool, "registry.write").await?;
-    let create = who.has_global(pool, "companies.create").await?;
-    who.global(pool, "people.identity").await?;
-    let mut tx = repo::begin(pool).await?;
+    let mut tx = repo::begin_authorized(pool, who).await?;
+    let scope = who.scope_tx(&mut tx, "registry.write").await?;
+    let create = who.has_global_tx(&mut tx, "companies.create").await?;
+    who.global_tx(&mut tx, "people.identity").await?;
     let latest = plan(&mut tx, draft).await?;
     check_scope(&latest.review, &scope, create)?;
     if !latest.review.ready || latest.fingerprint != fingerprint {
@@ -456,8 +456,10 @@ pub fn check_scope(review: &Review, scope: &[i64], create: bool) -> Result<()> {
             .candidates
             .iter()
             .any(|company| !scope.contains(&company.id))
-        || (review.company_id.is_none() && review.candidates.is_empty() && !create)
     {
+        return Err(Problem::referral());
+    }
+    if review.company_id.is_none() && review.candidates.is_empty() && !create {
         return Err(auth::Error::Denied.into());
     }
     Ok(())

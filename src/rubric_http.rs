@@ -18,14 +18,13 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const MAX_FILE: usize = module_esocial::registry_xlsx::MAX_WORKBOOK;
 const MAX_ROWS: usize = module_esocial::registry_xlsx::MAX_ROWS;
-const TTL: Duration = Duration::from_secs(20 * 60);
 type Result<T> = std::result::Result<T, Problem>;
 
 struct Service {
@@ -36,7 +35,8 @@ struct Service {
 
 #[derive(Clone)]
 struct Draft {
-    started: Instant,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    revision: u64,
     owner: (Uuid, Uuid),
     catalog: i64,
     profile: Option<i64>,
@@ -142,7 +142,7 @@ async fn create_catalog(
         valid_text(name, 160) && valid_text(source, 160),
         "Informe o nome e o sistema de folha.",
     )?;
-    let mut tx = write_tx(&service.pool).await?;
+    let mut tx = write_tx(&service.pool, &who).await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO core.rubric_catalogs(name,source) VALUES($1,$2) RETURNING id",
     )
@@ -171,7 +171,7 @@ async fn create_profile(
 ) -> Result<Json<i64>> {
     let name = input.name.trim();
     ensure(valid_text(name, 160), "Informe o nome do perfil.")?;
-    let mut tx = write_tx(&service.pool).await?;
+    let mut tx = write_tx(&service.pool, &who).await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO esocial.calculation_profiles(name) VALUES($1) RETURNING id",
     )
@@ -335,11 +335,13 @@ fn identical(left: &Definition, right: &Definition) -> bool {
         && left.active == right.active
 }
 
-async fn write_tx(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
-    let mut tx = pool.begin().await?;
+async fn write_tx(pool: &PgPool, who: &Principal) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = auth::transaction::begin(pool).await?;
+    who.guard(&mut tx, None).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(1804411831)")
         .execute(&mut *tx)
         .await?;
+    who.global_tx(&mut tx, "rubrics.manage").await?;
     Ok(tx)
 }
 
@@ -372,7 +374,7 @@ async fn save_definition(
         save.switches.is_none() || save.profile_id.is_some(),
         "Selecione o perfil das inclusões.",
     )?;
-    let mut tx = write_tx(&service.pool).await?;
+    let mut tx = write_tx(&service.pool, &who).await?;
     check_selection(&mut tx, catalog, save.profile_id).await?;
     let d = &save.definition;
     let conflicts: bool = sqlx::query_scalar(
@@ -455,13 +457,16 @@ async fn import(
     })
     .await
     .map_err(|_| Problem::input("O envio demorou demais."))??;
-    let mut conn = service.pool.acquire().await?;
+    let mut conn = write_tx(&service.pool, &who).await?;
     check_selection(&mut conn, catalog, filter.profile_id).await?;
     let existing = catalog_rows(&mut conn, catalog, filter.profile_id, "", false).await?;
     inspect_rows(&mut rows, &existing, filter.profile_id, &provenance);
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
     let id = Uuid::new_v4();
     let mut drafts = service.drafts.lock().unwrap();
-    drafts.retain(|_, draft| draft.started.elapsed() < TTL);
+    drafts.retain(|_, draft| draft.expires_at > now);
     if drafts.len() >= 8 {
         return Err(Problem::conflict(
             "Há muitas revisões abertas. Aguarde a expiração de uma delas.",
@@ -470,7 +475,8 @@ async fn import(
     drafts.insert(
         id,
         Draft {
-            started: Instant::now(),
+            expires_at: now + chrono::TimeDelta::minutes(20),
+            revision: 1,
             owner: who.owner(),
             catalog,
             profile: filter.profile_id,
@@ -480,6 +486,7 @@ async fn import(
     );
     Ok(Json(Preview {
         id: id.to_string(),
+        revision: 1,
         rows,
     }))
 }
@@ -544,8 +551,9 @@ fn inspect_rows(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Review {
+    revision: u64,
     rows: Vec<PreviewRow>,
     confirm: bool,
 }
@@ -555,10 +563,23 @@ async fn cancel_review(
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
+    let mut tx = write_tx(&service.pool, &who).await?;
+    let completed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM esocial.rubric_draft_results WHERE draft_id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if completed {
+        return Err(auth::Error::Denied.into());
+    }
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
     let mut drafts = service.drafts.lock().unwrap();
     if !drafts
         .get(&id)
-        .is_some_and(|draft| who.owns(draft.owner) && draft.started.elapsed() < TTL)
+        .is_some_and(|draft| who.owns(draft.owner) && draft.expires_at > now)
     {
         return Err(auth::Error::Denied.into());
     }
@@ -572,14 +593,45 @@ async fn review(
     Path(id): Path<Uuid>,
     Json(mut input): Json<Review>,
 ) -> Result<Json<Preview>> {
+    let request_digest =
+        Sha256::digest(serde_json::to_vec(&input).map_err(|_| Problem::unavailable())?).to_vec();
+    let mut tx = write_tx(&service.pool, &who).await?;
+    // Any receipt is terminal, including one belonging to a different payload
+    // or session. Check before consulting pending memory.
+    let completed: Option<(bool, Option<sqlx::types::Json<Preview>>)> = sqlx::query_as(
+        "SELECT user_id=$2 AND session_id=$3 AND request_digest=$4 AS matches,
+           CASE WHEN user_id=$2 AND session_id=$3 AND request_digest=$4 THEN response END
+         FROM esocial.rubric_draft_results WHERE draft_id=$1",
+    )
+    .bind(id)
+    .bind(who.user_id)
+    .bind(who.session_id)
+    .bind(&request_digest)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((matches, response)) = completed {
+        return match (matches, response) {
+            (true, Some(response)) => Ok(Json(response.0)),
+            _ => Err(Problem::conflict(
+                "A revisão não está disponível. Envie o arquivo novamente.",
+            )),
+        };
+    }
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
     let draft = service
         .drafts
         .lock()
         .unwrap()
         .get(&id)
-        .filter(|draft| draft.started.elapsed() < TTL && who.owns(draft.owner))
+        .filter(|draft| {
+            draft.expires_at > now && who.owns(draft.owner) && draft.revision == input.revision
+        })
         .cloned()
-        .ok_or_else(|| Problem::conflict("A revisão expirou. Envie o arquivo novamente."))?;
+        .ok_or_else(|| {
+            Problem::conflict("A revisão não está disponível. Envie o arquivo novamente.")
+        })?;
     ensure(
         input.rows.len() <= MAX_ROWS
             && input.rows.len() == draft.rows.len()
@@ -591,7 +643,6 @@ async fn review(
                 == draft.rows,
         "As linhas da revisão não correspondem ao arquivo enviado.",
     )?;
-    let mut tx = write_tx(&service.pool).await?;
     check_selection(&mut tx, draft.catalog, draft.profile).await?;
     let existing = catalog_rows(&mut tx, draft.catalog, draft.profile, "", false).await?;
     for row in &mut input.rows {
@@ -627,14 +678,32 @@ async fn review(
         )
         .await?;
     }
-    tx.commit().await?;
-    if input.confirm {
-        service.drafts.lock().unwrap().remove(&id);
-    }
-    Ok(Json(Preview {
+    let response = Preview {
         id: id.to_string(),
+        revision: input.revision + 1,
         rows: input.rows,
-    }))
+    };
+    if input.confirm {
+        // This conditional insert is the definitive confirmation transition.
+        // Expiry is evaluated by PostgreSQL while the catalog lock is held.
+        let written = sqlx::query("INSERT INTO esocial.rubric_draft_results(draft_id,user_id,session_id,request_digest,response)
+          SELECT $1,$2,$3,$4,$5 WHERE clock_timestamp() < $6")
+            .bind(id).bind(who.user_id).bind(who.session_id).bind(request_digest)
+            .bind(sqlx::types::Json(&response)).bind(draft.expires_at).execute(&mut *tx).await?;
+        ensure(written.rows_affected() == 1, "A revisão expirou.")?;
+        tx.commit().await?;
+        service.drafts.lock().unwrap().remove(&id);
+    } else {
+        let live: bool = sqlx::query_scalar("SELECT clock_timestamp() < $1")
+            .bind(draft.expires_at)
+            .fetch_one(&mut *tx)
+            .await?;
+        ensure(live, "A revisão expirou.")?;
+        if let Some(draft) = service.drafts.lock().unwrap().get_mut(&id) {
+            draft.revision = response.revision;
+        }
+    }
+    Ok(Json(response))
 }
 
 async fn company_rules(
@@ -702,13 +771,12 @@ async fn assign(
     Path(company): Path<i64>,
     Json(a): Json<Assignment>,
 ) -> Result<Json<()>> {
-    who.company(&service.pool, "registry.write", company)
-        .await?;
     ensure(
         company > 0 && validity(&a.first, a.last.as_deref()),
         "Informe empresa e vigência válidas.",
     )?;
-    let mut tx = write_tx(&service.pool).await?;
+    let mut tx = write_tx(&service.pool, &who).await?;
+    who.company_tx(&mut tx, "registry.write", company).await?;
     check_selection(&mut tx, a.catalog_id, Some(a.profile_id)).await?;
     let conflicts: bool = sqlx::query_scalar(
         r#"SELECT EXISTS(SELECT FROM esocial.company_catalogs
@@ -744,14 +812,13 @@ async fn save_exception(
     Path(company): Path<i64>,
     Json(mut input): Json<Exception>,
 ) -> Result<Json<()>> {
-    who.company(&service.pool, "registry.write", company)
-        .await?;
     normalize(&mut input.definition)?;
     let flags = input
         .switches
         .ok_or_else(|| Problem::input("Informe as duas inclusões."))?;
     let d = input.definition;
-    let mut tx = write_tx(&service.pool).await?;
+    let mut tx = write_tx(&service.pool, &who).await?;
+    who.company_tx(&mut tx, "registry.write", company).await?;
     sqlx::query("INSERT INTO esocial.overtime_reporting_rules(company_id,code,rubric_table,effective_from,effective_until,description,include_value,count_hours)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(company_id,code,rubric_table,effective_from) DO UPDATE
         SET description=excluded.description,include_value=excluded.include_value,count_hours=excluded.count_hours,effective_until=excluded.effective_until")
@@ -835,6 +902,9 @@ impl Problem {
 }
 impl From<sqlx::Error> for Problem {
     fn from(error: sqlx::Error) -> Self {
+        if let Some((status, message)) = crate::auth::mutation_error(&error) {
+            return Self(status, message.into());
+        }
         match error.as_database_error().and_then(|e| e.code()).as_deref() {
             Some("23505") => Self::conflict("Já existe um cadastro com essa identificação."),
             Some("23503" | "23514") => Self::input("Selecione cadastros e valores válidos."),
@@ -858,11 +928,219 @@ fn ensure(condition: bool, message: &str) -> Result<()> {
 impl From<auth::Error> for Problem {
     fn from(error: auth::Error) -> Self {
         match error {
+            auth::Error::Database(error) => error.into(),
+            auth::Error::Session => Self(
+                StatusCode::UNAUTHORIZED,
+                "Sua sessão terminou. Entre novamente para continuar.".into(),
+            ),
             auth::Error::Denied => Self(
                 StatusCode::FORBIDDEN,
                 "Você não tem acesso a este recurso.".into(),
             ),
             _ => Self::unavailable(),
         }
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::str::FromStr;
+
+    async fn pool(name: &str) -> PgPool {
+        let options = PgConnectOptions::from_str(&std::env::var(name).unwrap()).unwrap();
+        assert!(options
+            .get_database()
+            .unwrap()
+            .starts_with("auth_remediation_test"));
+        PgPoolOptions::new().connect_with(options).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated migrated auth_remediation_test database"]
+    async fn confirmation_revalidates_expiry_after_waiting_on_catalog_lock() {
+        let owner = pool("AUTH_TEST_OWNER").await;
+        let runtime = pool("AUTH_TEST_URL").await;
+        let user = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        sqlx::query("INSERT INTO auth.users(id,login) VALUES($1,'fixture.rubric_expiry')")
+            .bind(user)
+            .execute(&owner)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO auth.global_roles VALUES($1,'administrator')")
+            .bind(user)
+            .execute(&owner)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO auth.sessions(id,user_id,digest,csrf_digest,credential_version,idle_until,absolute_until)
+            VALUES($1,$2,decode(repeat('ab',32),'hex'),decode(repeat('bc',32),'hex'),0,now()+interval '1 hour',now()+interval '2 hours')")
+            .bind(session).bind(user).execute(&owner).await.unwrap();
+        let who:Principal=sqlx::query_as("SELECT user_id,id AS session_id,'fixture' AS login,csrf_digest,$2::uuid AS request_id FROM auth.sessions WHERE id=$1")
+            .bind(session).bind(Uuid::new_v4()).fetch_one(&owner).await.unwrap();
+        let catalog:i64=sqlx::query_scalar("INSERT INTO core.rubric_catalogs(name,source) VALUES('Fixture expiry','Fixture') RETURNING id")
+            .fetch_one(&owner).await.unwrap();
+        let id = Uuid::new_v4();
+        let service = Arc::new(Service {
+            pool: runtime,
+            parsers: Arc::new(Semaphore::new(1)),
+            drafts: Mutex::new(HashMap::from([(
+                id,
+                Draft {
+                    expires_at: sqlx::query_scalar(
+                        "SELECT clock_timestamp() + interval '20 minutes'",
+                    )
+                    .fetch_one(&owner)
+                    .await
+                    .unwrap(),
+                    revision: 1,
+                    owner: who.owner(),
+                    catalog,
+                    profile: None,
+                    provenance: "fictional".into(),
+                    rows: BTreeSet::from([1]),
+                },
+            )])),
+        });
+        let mut blocker = owner.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(1804411831)")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let route_service = service.clone();
+        let pending_actor = who.clone();
+        let confirmation = tokio::spawn(async move {
+            review(
+                State(route_service),
+                Extension(pending_actor),
+                Path(id),
+                Json(Review {
+                    revision: 1,
+                    confirm: true,
+                    rows: vec![PreviewRow {
+                        row: 1,
+                        definition: Definition {
+                            code: "EXPIRY".into(),
+                            description: "Fixture".into(),
+                            first: "2026-01".into(),
+                            active: true,
+                            ..Definition::default()
+                        },
+                        ..PreviewRow::default()
+                    }],
+                }),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5),async {
+            loop {
+                if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=1804411831 AND NOT granted)")
+                    .fetch_one(&owner).await.unwrap() {break;}
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let expired = sqlx::query_scalar("SELECT clock_timestamp() - interval '1 second'")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+        service
+            .drafts
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .expires_at = expired;
+        blocker.commit().await.unwrap();
+        assert!(confirmation.await.unwrap().is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM core.rubric_definitions WHERE catalog_id=$1"
+            )
+            .bind(catalog)
+            .fetch_one(&owner)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM esocial.rubric_draft_results WHERE draft_id=$1"
+            )
+            .bind(id)
+            .fetch_one(&owner)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit.events WHERE action='confirm_rubrics' AND target=$1"
+            )
+            .bind(catalog.to_string())
+            .fetch_one(&owner)
+            .await
+            .unwrap(),
+            0
+        );
+        let mut stale = service.drafts.lock().unwrap().get(&id).unwrap().clone();
+        stale.expires_at = sqlx::query_scalar("SELECT clock_timestamp() + interval '20 minutes'")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+        let committed = Uuid::new_v4();
+        service
+            .drafts
+            .lock()
+            .unwrap()
+            .insert(committed, stale.clone());
+        let submit = |confirm, revision| {
+            review(
+                State(service.clone()),
+                Extension(who.clone()),
+                Path(committed),
+                Json(Review {
+                    confirm,
+                    revision,
+                    rows: vec![PreviewRow {
+                        row: 1,
+                        definition: Definition {
+                            code: "TERMINAL".into(),
+                            description: "Fixture".into(),
+                            first: "2026-01".into(),
+                            active: true,
+                            ..Definition::default()
+                        },
+                        ..PreviewRow::default()
+                    }],
+                }),
+            )
+        };
+        let original = submit(true, 1).await.unwrap().0;
+        // Restore the pre-commit cached copy to model a task paused before
+        // post-commit cleanup. The persisted receipt must win every time.
+        service.drafts.lock().unwrap().insert(committed, stale);
+        assert_eq!(submit(false, 1).await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(submit(true, 2).await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(
+            cancel_review(
+                State(service.clone()),
+                Extension(who.clone()),
+                Path(committed)
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            serde_json::to_value(submit(true, 1).await.unwrap().0).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+        let effects: (i64, i64) = sqlx::query_as("SELECT
+            (SELECT count(*) FROM core.rubric_definitions WHERE catalog_id=$1),
+            (SELECT count(*) FROM audit.events WHERE action='confirm_rubrics' AND target=$1::bigint::text)")
+            .bind(catalog).fetch_one(&owner).await.unwrap();
+        assert_eq!(effects, (1, 1));
     }
 }

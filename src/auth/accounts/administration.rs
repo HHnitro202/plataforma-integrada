@@ -2,6 +2,7 @@ use super::{challenge, invalidate_challenges, normalized, pages, revoke};
 use crate::auth::{audit_change, Error, Principal, Result, Service};
 use axum::{
     extract::{Extension, State},
+    http::HeaderMap,
     response::{IntoResponse, Redirect, Response},
     Form,
 };
@@ -11,31 +12,68 @@ use uuid::Uuid;
 
 #[derive(Deserialize)]
 pub(super) struct AdminEdit {
+    csrf: String,
     action: String,
-    login: Option<String>,
-    user: Option<Uuid>,
-    company: Option<i64>,
-    role: Option<String>,
+    pub(super) login: Option<String>,
+    pub(super) user: Option<Uuid>,
+    pub(super) company: Option<i64>,
+    pub(super) role: Option<String>,
     session: Option<String>,
 }
 
 pub(super) async fn admin(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    headers: HeaderMap,
     Form(input): Form<AdminEdit>,
 ) -> Result<Response> {
-    who.global(&service.pool, "users.manage").await?;
-    let mut tx = service.pool.begin().await?;
+    crate::auth::session::require_form_csrf(&input.csrf, &who)?;
+    match apply(&service, &who, &input).await {
+        Err(Error::Database(error)) => {
+            if let Some((status, message)) = crate::auth::mutation_error(&error) {
+                if let Ok(page) =
+                    super::pages::users_page(&service, &headers, &who, Some((&input, message)))
+                        .await
+                {
+                    return Ok((status, page).into_response());
+                }
+            }
+            Err(Error::Database(error))
+        }
+        other => other,
+    }
+}
+
+async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<Response> {
+    let mut tx = crate::auth::transaction::begin(&service.pool).await?;
     admin_guard(&mut tx).await?;
-    let allowed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM auth.global_roles gr
-      JOIN auth.role_permissions rp ON rp.role=gr.role JOIN auth.users u ON u.id=gr.user_id
-      JOIN auth.sessions s ON s.user_id=u.id WHERE gr.user_id=$1 AND rp.permission='users.manage'
-      AND s.id=$2 AND s.created_at>clock_timestamp()-interval '15 minutes' AND s.revoked_at IS NULL AND u.disabled_at IS NULL
-      AND s.credential_version=u.credential_version AND s.idle_until>clock_timestamp() AND s.absolute_until>clock_timestamp())")
-        .bind(who.user_id).bind(who.session_id).fetch_one(&mut *tx).await?;
+    who.guard(&mut tx, input.user).await?;
+    who.global_tx(&mut tx, "users.manage").await?;
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM auth.sessions
+         WHERE id=$1 AND user_id=$2 AND created_at>clock_timestamp()-interval '15 minutes'
+           AND idle_until>clock_timestamp() AND absolute_until>clock_timestamp())",
+    )
+    .bind(who.session_id)
+    .bind(who.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
     if !allowed {
         return Err(Error::Denied);
     }
+    let company = match input.action.as_str() {
+        "grant_company" | "remove_company" => {
+            let requested = input.company.ok_or(Error::Input)?;
+            Some(
+                sqlx::query_scalar("SELECT id FROM core.companies WHERE id=$1")
+                    .bind(requested)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(Error::Input)?,
+            )
+        }
+        _ => None,
+    };
     let (user, secret) = if input.action == "create" {
         let login = input
             .login
@@ -65,16 +103,16 @@ pub(super) async fn admin(
         if !live && input.action != "enable" {
             return Err(Error::Conflict);
         }
-        (user, update_user(&mut tx, user, &input).await?)
+        (user, update_user(&mut tx, user, input).await?)
     };
     ensure_admin(&mut tx).await?;
     audit_change(
         &mut tx,
-        &who,
+        who,
         &input.action,
         "user",
         Some(user.to_string()),
-        input.company,
+        company,
         None,
     )
     .await?;
@@ -179,7 +217,7 @@ async fn ensure_admin(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 
 pub async fn provision(pool: PgPool, mode: &str, login: &str) -> Result<String> {
     let login = normalized(login).ok_or(Error::Input)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::auth::transaction::begin(&pool).await?;
     admin_guard(&mut tx).await?;
     let user = if mode == "--provision-admin" {
         let existing: bool = sqlx::query_scalar(
@@ -206,12 +244,13 @@ pub async fn provision(pool: PgPool, mode: &str, login: &str) -> Result<String> 
         let id: Uuid = sqlx::query_scalar(
             "SELECT u.id FROM auth.users u WHERE login=$1 AND EXISTS (
           SELECT FROM auth.global_roles g JOIN auth.role_permissions p ON p.role=g.role
-          WHERE g.user_id=u.id AND p.permission='users.manage') FOR UPDATE",
+          WHERE g.user_id=u.id AND p.permission='users.manage')",
         )
         .bind(&login)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Input)?;
+        crate::auth::transaction::lock_subjects(&mut tx, &[id]).await?;
         sqlx::query("UPDATE auth.users SET disabled_at=NULL,credential_version=credential_version+1 WHERE id=$1")
             .bind(id).execute(&mut *tx).await?;
         revoke(&mut tx, id, None).await?;
@@ -228,8 +267,8 @@ pub async fn provision(pool: PgPool, mode: &str, login: &str) -> Result<String> 
     )
     .await?;
     sqlx::query(
-        "INSERT INTO audit.events(actor_kind,action,resource,target,outcome,request_id)
-      VALUES('console',$1,'user',$2,'success',$3)",
+        "INSERT INTO audit.events(actor_kind,action,resource,target,outcome,request_id,scope_kind)
+      VALUES('console',$1,'user',$2,'success',$3,'platform')",
     )
     .bind(if mode == "--provision-admin" {
         "provision_admin"

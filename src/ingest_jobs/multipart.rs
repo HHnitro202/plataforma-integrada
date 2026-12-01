@@ -54,9 +54,29 @@ pub(super) async fn stream(
         .open(config.store.name(id))
         .await
         .map_err(|_| Problem::storage())?;
+    let source = stream_into(body, &boundary, &mut destination, limit).await?;
+    destination
+        .set_permissions(config.store.retained_permissions())
+        .await
+        .map_err(|_| Problem::storage())?;
+    drop(destination);
+    let store = config.store.clone();
+    tokio::task::spawn_blocking(move || store.sync())
+        .await
+        .map_err(|_| Problem::storage())?
+        .map_err(|_| Problem::storage())?;
+    Ok(source)
+}
+
+pub(super) async fn stream_into(
+    body: Body,
+    boundary: &str,
+    destination: &mut tokio::fs::File,
+    limit: u64,
+) -> Result<(i64, String), Problem> {
     let mut parts = body.into_data_stream();
     let mut writer = SourceWriter {
-        file: &mut destination,
+        file: &mut *destination,
         len: 0,
         hash: Sha256::new(),
         max: limit,
@@ -131,12 +151,6 @@ pub(super) async fn stream(
     destination
         .sync_all()
         .await
-        .map_err(|_| Problem::storage())?;
-    drop(destination);
-    let store = config.store.clone();
-    tokio::task::spawn_blocking(move || store.sync())
-        .await
-        .map_err(|_| Problem::storage())?
         .map_err(|_| Problem::storage())?;
     Ok(source)
 }

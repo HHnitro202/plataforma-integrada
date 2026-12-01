@@ -28,8 +28,9 @@ pub fn set_cookie(
     strict: bool,
 ) -> Result<()> {
     let same_site = if strict { "Strict" } else { "Lax" };
+    let http_only = if name == CSRF { "" } else { "; HttpOnly" };
     let value = HeaderValue::from_str(&format!(
-        "{name}={value}; Path=/; Secure; HttpOnly; SameSite={same_site}; Max-Age={age}"
+        "{name}={value}; Path=/; Secure{http_only}; SameSite={same_site}; Max-Age={age}"
     ))
     .map_err(|_| Error::Unavailable)?;
     headers.append(header::SET_COOKIE, value);
@@ -37,14 +38,17 @@ pub fn set_cookie(
 }
 
 pub fn csrf(headers: &HeaderMap, who: &Principal) -> bool {
-    let supplied = headers
-        .get("x-platform-csrf")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| cookie(headers, CSRF));
-    supplied
-        .filter(|token| crypto::canonical_token(token))
-        .is_some_and(|token| crypto::digest(&token).ct_eq(&who.csrf_digest).into())
+    let mut values = headers.get_all("x-platform-csrf").iter();
+    let value = values.next().and_then(|v| v.to_str().ok());
+    values.next().is_none() && value.is_some_and(|value| csrf_matches(value, who))
+}
+
+pub fn csrf_matches(value: &str, who: &Principal) -> bool {
+    crypto::canonical_token(value) && crypto::digest(value).ct_eq(&who.csrf_digest).into()
+}
+
+pub fn require_form_csrf(value: &str, who: &Principal) -> Result<()> {
+    csrf_matches(value, who).then_some(()).ok_or(Error::Origin)
 }
 
 pub async fn authenticate(
@@ -68,8 +72,10 @@ pub async fn authenticate(
     .await?;
     if let Some(principal) = &found {
         sqlx::query("UPDATE auth.sessions SET seen_at=clock_timestamp(),
-             idle_until=least(absolute_until,clock_timestamp()+make_interval(secs=>$2))
-             WHERE id=$1 AND revoked_at IS NULL AND seen_at<clock_timestamp()-interval '30 seconds'")
+             idle_until=greatest(idle_until,least(absolute_until,clock_timestamp()+make_interval(secs=>$2)))
+             WHERE id=(SELECT id FROM auth.sessions WHERE id=$1 AND revoked_at IS NULL
+               AND idle_until>clock_timestamp() AND absolute_until>clock_timestamp()
+               AND seen_at<clock_timestamp()-interval '30 seconds' FOR UPDATE SKIP LOCKED)")
             .bind(principal.session_id).bind(service.idle).execute(&service.pool).await?;
     }
     Ok(found)

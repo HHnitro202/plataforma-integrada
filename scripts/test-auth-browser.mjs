@@ -1,6 +1,7 @@
 // Requires a disposable identity_test server, Chromium's debugger and Node 20+.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 const origin = process.env.IDENTITY_TEST_ORIGIN;
 const debuggerUrl = process.env.IDENTITY_TEST_CDP;
 const bootstrap = process.env.IDENTITY_TEST_ENROLLMENT;
@@ -76,7 +77,9 @@ async function browser() {
     return evalPage(`(async () => {
       const options = ${JSON.stringify(options)};
       const headers = { 'x-esocial-request': '1' };
-      if (options.csrf !== undefined) headers['x-platform-csrf'] = options.csrf;
+      const csrf = document.cookie.split(';').map(c => c.trim()).find(c => c.startsWith('__Host-platform-csrf='))?.split('=')[1];
+      if (options.csrf !== undefined || csrf) headers['x-platform-csrf'] = options.csrf ?? csrf;
+      if (options.method === 'POST' && !options.json && options.body && !('csrf' in options.body)) options.body.csrf = csrf;
       if (options.json) headers['content-type'] = 'application/json';
       const body = options.method === 'POST'
         ? (options.json ? JSON.stringify(options.body) : new URLSearchParams(options.body)) : undefined;
@@ -125,13 +128,16 @@ try {
   assert.equal(rotated.url, '/');
   assert.notEqual((await first.cookies()).find(c => c.name === '__Host-platform').value, original.value);
 
-  const invitation = secretFrom(await act({ action: 'create', login: 'beta.office' }));
+  const invitation = secretFrom(await act({ action: 'create', login: 'beta.office', company: 2 }));
+  assert.equal(db("SELECT scope_kind||':'||cardinality(company_scope)||':'||(company_id IS NULL) FROM audit.events WHERE action='create' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'platform:0:true');
   assert.ok(invitation);
   assert.equal((await redeem(second, invitation, password)).url, '/entrar');
   assert.equal((await login(second, 'beta.office', password)).url, '/');
   const beta = await idFor('beta.office');
   assert.equal((await second.get('/administracao/usuarios')).status, 403);
   assert.equal((await act({ action: 'grant_company', user: beta, company: 2, role: 'viewer' })).status, 200);
+  assert.equal((await act({ action: 'grant_company', user: beta, company: 99999, role: 'viewer' })).status, 400);
+  assert.equal(db("SELECT scope_kind||':'||company_id||':'||company_scope::text FROM audit.events WHERE action='grant_company' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'companies:2:{2}');
   const options = await second.get('/api/esocial/consulta/empresas');
   assert.equal(options.cache, 'no-store');
   assert.deepEqual(JSON.parse(options.text).map(company => company.id), [2]);
@@ -144,6 +150,32 @@ try {
   assert.equal((await second.call('/api/esocial/consulta/exportar/xlsx', { company_id: 2 })).status, 403);
   assert.equal((await act({ action: 'grant_company', user: beta, company: 2, role: 'operator' })).status, 200);
   assert.equal((await second.call('/api/registry/companies', { id: 1, legal_name: 'Forged name' })).status, 403);
+  db("INSERT INTO core.company_identifiers VALUES ('1','12340000',1); INSERT INTO core.establishments(company_id,kind,number) VALUES (1,'1','12340000000190')");
+  const restrictedCompany = '/api/registry/companies';
+  const employerConflict = await second.call(restrictedCompany, {
+    id: 2, legal_name: 'Empresa fictícia B', employer: {kind:'1',number:'12340000'},
+  });
+  const establishmentConflict = await second.call(restrictedCompany, {
+    id: 2, legal_name: 'Empresa fictícia B', establishment: {
+      label: 'Unidade fictícia', registration: {kind:'1',number:'12340000000190'},
+    },
+  });
+  assert.equal(employerConflict.status, 409);
+  assert.equal(establishmentConflict.status, 409);
+  assert.equal(employerConflict.text, establishmentConflict.text);
+  assert.match(establishmentConflict.text, /administrador de cadastros/);
+  db("INSERT INTO core.company_identifiers VALUES ('1','12340001',2); INSERT INTO core.people(cpf) VALUES ('00100000000'),('00200000000'); INSERT INTO esocial.employment_relationships(company_id,person_id) SELECT CASE WHEN cpf='00100000000' THEN 2 ELSE 1 END,id FROM core.people");
+  const relation = Number(db("SELECT id FROM esocial.employment_relationships WHERE company_id=2"));
+  const reassign = (cpf) => second.call('/api/registry/workers', {
+    relationship_id:relation, company_id:2, input:{
+      fields:{cpf,employer_kind:'1',employer_number:'12340001'}, status:null, replace_confirmed:false,
+    },
+  });
+  const inaccessibleCpf = await reassign('00200000000');
+  const absentCpf = await reassign('00300000000');
+  assert.equal(inaccessibleCpf.status, 409);
+  assert.equal(inaccessibleCpf.text, establishmentConflict.text);
+  assert.equal(absentCpf.text, establishmentConflict.text);
   assert.equal((await second.call('/api/esocial/consulta/exportar/xlsx',
     { company_id: 1, first: '2026-01', last: '2026-01' })).status, 403);
   const forged = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
@@ -210,13 +242,218 @@ try {
   assert.equal(db("SELECT count(*) FROM auth.users WHERE login='rollback.example'"), '0');
   db('DROP TRIGGER reject_audit ON audit.events; DROP FUNCTION audit.reject_fictional_test()');
 
+  const catalog = await first.call('/api/esocial/rubricas/catalogos', { name: 'Fictional audit catalog', source: 'Fixture' });
+  assert.equal(catalog.status, 200);
+  async function rubricDraft(code) {
+    return first.evalPage(`(async () => {
+      const template = await (await fetch('/esocial/rubricas/modelo.csv')).text();
+      const form = new FormData();
+      form.append('arquivo', new Blob([template, ${JSON.stringify(code)} + ';;Rubrica fictícia;;;2026-01;;;;' + String.fromCharCode(13,10)]), 'fixture.csv');
+      const csrf = document.querySelector('input[name=csrf]').value;
+      const res = await fetch('/api/esocial/rubricas/catalogos/' + ${JSON.stringify(catalog.text)} + '/importar',
+        {method:'POST', headers:{'x-esocial-request':'1','x-platform-csrf':csrf},body:form});
+      if (!res.ok) throw new Error('could not create fixture draft');
+      return res.json();
+    })()`);
+  }
+  await first.visit('/administracao/usuarios');
+  const confirm = await rubricDraft('FIXTURE1');
+  const confirmation = { revision: confirm.revision, rows: confirm.rows, confirm: true };
+  const reviewPath = '/api/esocial/rubricas/revisoes/' + confirm.id;
+  const confirmations = await Promise.all([first.call(reviewPath, confirmation), first.call(reviewPath, confirmation)]);
+  assert.deepEqual(confirmations.map(res => res.status), [200, 200]);
+  assert.equal(confirmations[0].text, confirmations[1].text);
+  assert.equal((await first.call(reviewPath, confirmation)).status, 200);
+  assert.equal(db("SELECT count(*) FROM audit.events WHERE action='confirm_rubrics'"), '1');
+  assert.equal(db("SELECT count(*) FROM core.rubric_definitions WHERE code='FIXTURE1'"), '1');
+
+  const cancel = await rubricDraft('FIXTURE2');
+  const cancelPath = '/api/esocial/rubricas/revisoes/' + cancel.id;
+  const deadline = await Promise.all([
+    first.call(cancelPath, { revision: cancel.revision, rows: cancel.rows, confirm: true }),
+    first.evalPage(`fetch(${JSON.stringify(cancelPath)}, {method:'DELETE', headers:{'x-esocial-request':'1',
+      'x-platform-csrf':document.querySelector('input[name=csrf]').value}}).then(r=>r.status)`),
+  ]);
+  assert.ok((deadline[0].status === 200 && deadline[1] === 403)
+    || (deadline[0].status === 409 && deadline[1] === 204));
+  assert.equal(db("SELECT count(*) FROM core.rubric_definitions WHERE code='FIXTURE2'"),
+    deadline[0].status === 200 ? '1' : '0');
+  assert.equal(db("SELECT count(*) FROM audit.events WHERE action='confirm_rubrics'"),
+    deadline[0].status === 200 ? '2' : '1');
+
+  db("INSERT INTO audit.events(actor_kind,action,resource,outcome,request_id,scope_kind,company_scope) VALUES ('console','fixture_multicompany','fixture','success',gen_random_uuid(),'companies',ARRAY[1,2]),('console','fixture_unclassified','fixture','success',gen_random_uuid(),'unknown',ARRAY[]::bigint[])");
+  assert.match((await first.get('/administracao/auditoria')).text, /fixture_multicompany/);
+  assert.doesNotMatch((await first.get('/administracao/auditoria')).text, /fixture_unclassified/);
+  assert.equal((await act({action:'remove_company', user:alpha, role:'operator', company:2})).status, 200);
+  assert.doesNotMatch((await first.get('/administracao/auditoria')).text, /fixture_multicompany/);
+  assert.equal((await act({action:'grant_company', user:alpha, role:'operator', company:2})).status, 200);
+
   const demotions = await Promise.all([
     act({ action: 'remove_global', user: gamma, role: 'administrator' }),
     second.post('/administracao/usuarios', { action: 'remove_global', user: alpha, role: 'administrator' }),
   ]);
   assert.deepEqual(demotions.map(result => result.status).sort(), [200, 403]);
   assert.equal(db("SELECT count(*) FROM auth.global_roles WHERE role='administrator'"), '1');
+  // Either caller may win the demotion race. Restore the two fictional
+  // administrators before the next, independently controlled scenario.
+  db("INSERT INTO auth.global_roles SELECT id,'administrator' FROM auth.users WHERE login IN ('alpha.admin','gamma.office') ON CONFLICT DO NOTHING");
 
+  function transaction() {
+    const child = spawn('psql', ['-h', socketDir, '-p', '55489', '-U', 'platform_owner', '-d', 'identity_test',
+      '-Atq', '-v', 'ON_ERROR_STOP=1']);
+    const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+    async function run(sql) {
+      child.stdin.write(sql + '\n');
+      child.stdin.write('\\echo completed_query\n');
+      const values = [];
+      for (;;) {
+        const {value, done} = await lines.next();
+        if (done) throw new Error('Test PostgreSQL command closed');
+        if (value === 'completed_query') return values.join('\n');
+        values.push(value);
+      }
+    }
+    return {run, close() { child.stdin.end(); child.kill(); }};
+  }
+  async function waitBlocked(search) {
+    const until = Date.now() + 5000;
+    while (Date.now() < until) {
+      const raw = db(search);
+      if (/^[0-9]+$/.test(raw)) return Number(raw);
+      await new Promise(setImmediate);
+    }
+    throw new Error('Expected PostgreSQL barrier was not reached');
+  }
+
+
+  const companyPath = '/api/registry/companies';
+  const activeName = () => db('SELECT legal_name FROM core.companies WHERE id=1');
+  const originalCompany = activeName();
+  const waitFor = async (condition) => {
+    const until = Date.now() + 8000;
+    while (Date.now() < until) {
+      if (condition()) return;
+      await new Promise(setImmediate);
+    }
+    throw new Error('Expected transaction cleanup was not observed');
+  };
+  const poolLock = transaction();
+  try {
+    await poolLock.run('BEGIN;');
+    const blocker = Number(await poolLock.run('SELECT pg_backend_pid();'));
+    await poolLock.run('SELECT pg_advisory_xact_lock(21120);');
+    const blocked = () => db("SELECT count(*) FROM pg_stat_activity WHERE usename='platform_app' AND " + blocker + "=ANY(pg_blocking_pids(pid))");
+    const timeout = first.call(companyPath, {id:1, legal_name:'Timed-out fixture'});
+    await waitFor(() => blocked() === '1');
+    const timedOut = await timeout;
+    assert.equal(timedOut.status, 409);
+    assert.match(timedOut.text, /bloqueou a alteração/);
+    assert.equal(activeName(), originalCompany);
+    await first.evalPage(`(() => {
+      const csrf = document.cookie.split('; ').find(v => v.startsWith('__Host-platform-csrf=')).split('=')[1];
+      window.fixtureCancellation = new AbortController();
+      fetch('/api/registry/companies', {method:'POST',signal:window.fixtureCancellation.signal,
+        headers:{'content-type':'application/json','x-platform-csrf':csrf,'x-esocial-request':'1'},
+        body:JSON.stringify({id:1,legal_name:'Cancelled fixture'})}).catch(() => {});
+    })()`);
+    await waitFor(() => blocked() === '1');
+    await first.evalPage('window.fixtureCancellation.abort()');
+    await waitFor(() => blocked() === '0');
+    assert.equal(activeName(), originalCompany);
+    await poolLock.run('COMMIT;');
+    assert.equal((await first.call(companyPath, {id:1,legal_name:originalCompany})).status, 200);
+  } finally {
+    poolLock.close();
+  }
+
+  if (process.env.IDENTITY_TEST_DEADLINE === '1') {
+    db(`CREATE FUNCTION core.fixture_slow_company() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.legal_name='Deadline fixture' THEN PERFORM pg_sleep(8); END IF; RETURN NEW; END $$;
+      CREATE TRIGGER fixture_slow_company BEFORE UPDATE ON core.companies
+        FOR EACH ROW EXECUTE FUNCTION core.fixture_slow_company()`);
+    const stalled = await first.call(companyPath, {id:1, legal_name:'Deadline fixture'});
+    assert.equal(stalled.status, 503);
+    assert.match(stalled.text, /Confira o registro antes de tentar novamente/);
+    assert.equal(activeName(), originalCompany);
+    db('DROP TRIGGER fixture_slow_company ON core.companies; DROP FUNCTION core.fixture_slow_company()');
+    assert.equal((await first.call(companyPath, {id:1,legal_name:originalCompany})).status, 200);
+    console.log('Five-second transaction deadline rolled back the write and the pool recovered');
+  }
+
+  // The owner transaction deliberately uses reverse order on a fictional
+  // company, so PostgreSQL must abort one of the two writers.
+  const reversed = transaction();
+  try {
+    await reversed.run('BEGIN;');
+    const blocker = Number(await reversed.run('SELECT pg_backend_pid();'));
+    await reversed.run('SELECT id FROM core.companies WHERE id=1 FOR UPDATE;');
+    const write = first.call(companyPath, {id:1, legal_name:'Deadlock fixture'});
+    await waitBlocked("SELECT pid FROM pg_stat_activity WHERE usename='platform_app' AND " + blocker + "=ANY(pg_blocking_pids(pid))");
+    let ownerRolledBack = false;
+    try {
+      await reversed.run('SELECT pg_advisory_xact_lock(21120); ROLLBACK;');
+    } catch {
+      ownerRolledBack = true;
+    }
+    const result = await write;
+    assert.equal(result.status, ownerRolledBack ? 200 : 409);
+    assert.equal(activeName(), ownerRolledBack ? 'Deadlock fixture' : originalCompany);
+    assert.equal((await first.call(companyPath, {id:1,legal_name:originalCompany})).status, 200);
+  } finally {
+    reversed.close();
+  }
+
+  const adminLock = transaction();
+  try {
+    await adminLock.run('BEGIN;');
+    await adminLock.run('SELECT pg_advisory_xact_lock(18745,1);');
+    const timedOut = await act({action:'create', login:'retained.fixture'});
+    assert.equal(timedOut.status, 409);
+    assert.match(timedOut.text, /name="login" value="retained\.fixture"/);
+    assert.equal(db("SELECT count(*) FROM auth.users WHERE login='retained.fixture'"), '0');
+    await adminLock.run('ROLLBACK;');
+  } finally { adminLock.close(); }
+  const actor = "'alpha.admin'";
+  const originalName = db('SELECT legal_name FROM core.companies WHERE id=1');
+  const auditBefore = Number(db("SELECT count(*) FROM audit.events WHERE action='save_company' AND company_id=1"));
+  const grant = transaction();
+  try {
+    await grant.run('BEGIN;');
+    const guard = Number(await grant.run('SELECT pg_backend_pid();'));
+    await grant.run("SELECT pg_advisory_xact_lock(hashtextextended(id::text,18745)) FROM auth.users WHERE login=" + actor + ';');
+    const pending = first.call(companyPath, {id:1, legal_name:'Fixture rejected by grant revocation'});
+    await waitBlocked("SELECT pid FROM pg_stat_activity WHERE usename='platform_app' AND " + guard + "=ANY(pg_blocking_pids(pid)) LIMIT 1");
+    assert.equal((await second.call(companyPath, {
+      id: 2, legal_name: 'Independent actor committed while another waited',
+    })).status, 200);
+    await grant.run("DELETE FROM auth.company_roles WHERE user_id=(SELECT id FROM auth.users WHERE login=" + actor + ") AND company_id=1 AND role='operator'; COMMIT;");
+    assert.equal((await pending).status, 403);
+    assert.equal(db('SELECT legal_name FROM core.companies WHERE id=1'), originalName);
+    assert.equal(Number(db("SELECT count(*) FROM audit.events WHERE action='save_company' AND company_id=1")), auditBefore);
+    db("INSERT INTO auth.company_roles SELECT id,1,'operator' FROM auth.users WHERE login=" + actor);
+  } finally { grant.close(); }
+
+  // Force the write to own its authorization lock, then wait behind the business lock.
+  const business = transaction();
+  const revoke = transaction();
+  try {
+    await business.run('BEGIN;');
+    const registryGuard = Number(await business.run('SELECT pg_backend_pid();'));
+    await business.run('SELECT pg_advisory_xact_lock(21120);');
+    const pending = first.call(companyPath, {id:1, legal_name:'Fixture committed first'});
+    const writer = await waitBlocked("SELECT pid FROM pg_stat_activity WHERE usename='platform_app' AND " + registryGuard + "=ANY(pg_blocking_pids(pid)) LIMIT 1");
+    await revoke.run('BEGIN;');
+    const revoker = Number(await revoke.run('SELECT pg_backend_pid();'));
+    const revoking = revoke.run("UPDATE auth.sessions SET revoked_at=clock_timestamp() WHERE user_id=(SELECT id FROM auth.users WHERE login=" + actor + ") AND revoked_at IS NULL; COMMIT;");
+    await waitBlocked('SELECT pid FROM pg_stat_activity WHERE pid=' + revoker + ' AND ' + writer + '=ANY(pg_blocking_pids(pid))');
+    await business.run('COMMIT;');
+    assert.equal((await pending).status, 200);
+    await revoking;
+    assert.equal(db('SELECT legal_name FROM core.companies WHERE id=1'), 'Fixture committed first');
+    assert.equal(Number(db("SELECT count(*) FROM audit.events WHERE action='save_company' AND company_id=1")), auditBefore + 1);
+    assert.equal((await first.call(companyPath, {id:1, legal_name:'Fixture rejected by session revocation'})).status, 401);
+  } finally { business.close(); revoke.close(); }
+  console.log('Bounded lock waits, cancellation cleanup, deadlock rollback and both HTTP authorization orderings passed');
   console.log('HTTPS Chromium authentication, rotation, scope, CSRF, revocation, disabling, reset, throttle, session expiry, audit rollback and concurrent demotion passed in two browser contexts');
 } finally {
   await first.close();

@@ -97,7 +97,13 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
         .get_database()
         .is_some_and(|name| name.starts_with("ingestion_test")));
     let owner = PgPoolOptions::new().connect_with(owner).await.unwrap();
+    let worker = PgConnectOptions::from_str(&std::env::var("INGEST_TEST_WORKER").unwrap()).unwrap();
+    assert!(worker
+        .get_database()
+        .is_some_and(|name| name.starts_with("ingestion_test")));
+    let worker = PgPoolOptions::new().connect_with(worker).await.unwrap();
     identity::seed(&owner, true).await;
+    identity::approve_synthetic_sources(&owner).await;
     let config = Config::from_env(None).unwrap();
     let app = identity::secured(
         ingest_jobs::routes(pool.clone(), Some(config.clone())),
@@ -107,7 +113,7 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
     let first = enqueue(&app, &synthetic::remuneration_zip()).await;
     assert_eq!(state(&pool, first).await, ("queued".into(), 0, 0, 0));
     assert_eq!(published(&pool, first).await, 0);
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     assert_eq!(state(&pool, first).await, ("completed".into(), 1, 1, 1));
@@ -117,14 +123,14 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
         "UPDATE esocial.archive_imports SET state='running',attempts=1,xml_documents=1 WHERE id=$1",
     )
     .bind(resumed)
-    .execute(&pool)
+    .execute(&owner)
     .await
     .unwrap();
     let bogus = "f".repeat(64);
     sqlx::query("INSERT INTO esocial.archive_import_documents(import_id,ordinal,xml_hash,xml_bytes,metadata) VALUES($1,1,$2,4,'{}')")
-        .bind(resumed).bind(&bogus).execute(&pool).await.unwrap();
+        .bind(resumed).bind(&bogus).execute(&owner).await.unwrap();
     assert_eq!(published(&pool, resumed).await, 0);
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     assert_eq!(state(&pool, resumed).await, ("completed".into(), 1, 0, 2));
@@ -139,7 +145,7 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
             "<pay:indRetif>2</pay:indRetif><pay:nrRecibo>SYNTH-R-1</pay:nrRecibo>",
         );
     let correction_id = enqueue(&app, correction.as_bytes()).await;
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     assert_eq!(state(&pool, correction_id).await.0, "completed");
@@ -150,18 +156,18 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
     let pending_original = enqueue(&app, original.as_bytes()).await;
     sqlx::query("UPDATE esocial.archive_imports SET state='running',attempts=1 WHERE id=$1")
         .bind(pending_original)
-        .execute(&pool)
+        .execute(&owner)
         .await
         .unwrap();
     sqlx::query("INSERT INTO esocial.archive_import_documents(import_id,ordinal,xml_hash,xml_bytes,metadata,business)
         SELECT $1,1,$2,4,'{}',business FROM esocial.archive_import_documents WHERE import_id=$3")
-        .bind(pending_original).bind(&bogus).bind(correction_id).execute(&pool).await.unwrap();
+        .bind(pending_original).bind(&bogus).bind(correction_id).execute(&owner).await.unwrap();
     assert_eq!(published(&pool, pending_original).await, 0);
     assert!(decisions(&pool)
         .await
         .contains(&("SYNTH-REMUN-2".into(), "pending".into())));
 
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     assert_eq!(
@@ -201,14 +207,14 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
         .replace("SYNTH-REMUN-1", "SYNTH-REMUN-3")
         .replace("SYNTH-R-1", "SYNTH-R-2");
     enqueue(&app, exclusion.as_bytes()).await;
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     assert!(decisions(&pool)
         .await
         .contains(&("SYNTH-EXCLUSION-1".into(), "pending".into())));
     enqueue(&app, second_employer.as_bytes()).await;
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     let final_decisions = decisions(&pool).await;
@@ -217,7 +223,7 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
     assert!(final_decisions.contains(&("SYNTH-REMUN-2".into(), "effective".into())));
 
     let malformed = enqueue(&app, b"<eSocial>").await;
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     assert_eq!(state(&pool, malformed).await.0, "failed");
@@ -233,8 +239,8 @@ async fn queued_processing_is_idempotent_and_unfinished_jobs_are_invisible() {
         .0,
         403
     );
-    bulk_publication_and_recovery(&pool, &config, &app).await;
-    cadastral_recovery(&pool, &config, &app).await;
+    bulk_publication_and_recovery(&pool, &worker, &config, &app).await;
+    cadastral_recovery(&pool, &owner, &worker, &config, &app).await;
 }
 
 fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -296,7 +302,12 @@ async fn consult(pool: &PgPool, id: i64) -> Value {
     body
 }
 
-async fn bulk_publication_and_recovery(pool: &PgPool, config: &Config, app: &Router) {
+async fn bulk_publication_and_recovery(
+    pool: &PgPool,
+    worker: &PgPool,
+    config: &Config,
+    app: &Router,
+) {
     let company: i64 = sqlx::query_scalar("INSERT INTO core.companies(legal_name) VALUES ('Empresa fictícia de importação') RETURNING id")
         .fetch_one(pool).await.unwrap();
     sqlx::query(
@@ -326,7 +337,7 @@ async fn bulk_publication_and_recovery(pool: &PgPool, config: &Config, app: &Rou
     let combined = archive(&[("first.zip", &one), ("second.zip", &two)]);
     let upload_id = enqueue(app, &combined).await;
     assert!(consult(pool, company).await["totals"].is_null());
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     let (status, initial) = api(
@@ -357,7 +368,7 @@ async fn bulk_publication_and_recovery(pool: &PgPool, config: &Config, app: &Rou
     assert!(first_report["monthly_totals"][1]["figures"].is_object());
 
     let repeat = enqueue(app, &combined).await;
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     assert_eq!(state(pool, repeat).await.2, 0);
@@ -369,7 +380,7 @@ async fn bulk_publication_and_recovery(pool: &PgPool, config: &Config, app: &Rou
     let (code, replay) = api(app, "POST", &path, None).await;
     assert_eq!(code, 202);
     assert_eq!(api(app, "POST", &path, None).await.0, 409);
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     let replay = Uuid::parse_str(replay["id"].as_str().unwrap()).unwrap();
@@ -392,7 +403,7 @@ async fn bulk_publication_and_recovery(pool: &PgPool, config: &Config, app: &Rou
             "<pay:vrRubr>7.10</pay:vrRubr>",
         );
     let id = enqueue(app, correction.as_bytes()).await;
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     let (_, changed) = api(
@@ -465,12 +476,12 @@ fn admission(
     )
 }
 
-async fn submit(pool: &PgPool, config: &Config, app: &Router, input: &[u8]) -> Uuid {
+async fn submit(worker: &PgPool, config: &Config, app: &Router, input: &[u8]) -> Uuid {
     let id = enqueue(app, input).await;
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
-    assert_eq!(state(pool, id).await.0, "completed");
+    assert_eq!(state(worker, id).await.0, "completed");
     id
 }
 
@@ -504,7 +515,13 @@ async fn payroll_fingerprint(pool: &PgPool) -> (String, String, String) {
         .fetch_one(pool).await.unwrap()
 }
 
-async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
+async fn cadastral_recovery(
+    pool: &PgPool,
+    owner: &PgPool,
+    worker: &PgPool,
+    config: &Config,
+    app: &Router,
+) {
     let company: i64 = sqlx::query_scalar(
         "INSERT INTO core.companies(legal_name) VALUES ('Empresa fictícia cadastral') RETURNING id",
     )
@@ -523,7 +540,7 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
         .replace(">00000000</pay:nrInsc>", ">45450000</pay:nrInsc>")
         .replace("SYNTH-REMUN-1", "CAD-PAYROLL")
         .replace("SYNTH-R-1", "CAD-PAYROLL-R");
-    submit(pool, config, app, payroll.as_bytes()).await;
+    submit(worker, config, app, payroll.as_bytes()).await;
     let before = consult(pool, company).await;
     assert!(before["workers"][0]["name"].is_null());
     let fingerprint = payroll_fingerprint(pool).await;
@@ -589,19 +606,19 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
         "UPDATE esocial.archive_imports SET state='completed',finished_at=now() WHERE id=$1",
     )
     .bind(legacy)
-    .execute(pool)
+    .execute(owner)
     .await
     .unwrap();
     // A prior index retained employer scope independently from cadastral evidence.
     sqlx::query("INSERT INTO esocial.archive_import_documents(import_id,ordinal,xml_hash,xml_bytes,metadata)
       VALUES($1,1,repeat('b',64),1,'{\"employer_type\":\"1\",\"employer_number\":\"45450000\"}')")
-        .bind(legacy).execute(pool).await.unwrap();
+        .bind(legacy).execute(owner).await.unwrap();
     let path = format!("/api/esocial/import-jobs/{legacy}/cadastral-backfill");
     let (code, reply) = api(app, "POST", &path, None).await;
     assert_eq!(code, StatusCode::ACCEPTED);
     assert_eq!(api(app, "POST", &path, None).await.0, StatusCode::CONFLICT);
     let backfill: Uuid = reply["id"].as_str().unwrap().parse().unwrap();
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     let (only, summary, published_payroll): (bool, Value, bool) = sqlx::query_as(
@@ -640,8 +657,8 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
         .any(|item| item["issue"] == "invalid_effective_date"));
     assert!(person_name(pool, "00000000000").await.is_none());
 
-    submit(pool, config, app, first.as_bytes()).await;
-    submit(pool, config, app, second.as_bytes()).await;
+    submit(worker, config, app, first.as_bytes()).await;
+    submit(worker, config, app, second.as_bytes()).await;
     let after = consult(pool, company).await;
     assert_eq!(after["totals"], before["totals"]);
     assert_eq!(after["workers"][0]["name"], "Nome fictício confirmado");
@@ -675,7 +692,7 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
 
     let exclusion = cadastral_xml("evtExclusao", "CAD-EXCLUSION", "CAD-EXCLUSION-R", "",
         "<infoExclusao><tpEvento>S-2299</tpEvento><nrRecEvt>CAD-TERMINATION-R</nrRecEvt><ideTrabalhador><cpfTrab>00000000000</cpfTrab></ideTrabalhador></infoExclusao>");
-    submit(pool, config, app, exclusion.as_bytes()).await;
+    submit(worker, config, app, exclusion.as_bytes()).await;
     let end: Option<chrono::NaiveDate> = sqlx::query_scalar(
         "SELECT termination FROM esocial.employment_relationships WHERE company_id=$1 AND matricula='9001'"
     ).bind(company).fetch_one(pool).await.unwrap();
@@ -684,7 +701,7 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
         .replace("CAD-EXCLUSION", "CAD-EXCLUSION-ADMISSION")
         .replace("S-2299", "S-2200")
         .replace("CAD-TERMINATION-R", "CAD-ADMISSION-SECOND-R");
-    submit(pool, config, app, excluded_admission.as_bytes()).await;
+    submit(worker, config, app, excluded_admission.as_bytes()).await;
     let inactive: bool = sqlx::query_scalar(
         "SELECT cadastral_inactive FROM esocial.employment_relationships WHERE company_id=$1 AND matricula='9002'"
     ).bind(company).fetch_one(pool).await.unwrap();
@@ -694,7 +711,7 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
         .execute(pool).await.unwrap();
     let (code, response) = api(app, "POST", &path, None).await;
     assert_eq!(code, StatusCode::ACCEPTED);
-    ingest_jobs::run(pool.clone(), config.clone(), true)
+    ingest_jobs::run(worker.clone(), config.clone(), true)
         .await
         .unwrap();
     let count: i64 = sqlx::query_scalar(
@@ -723,6 +740,7 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
         .any(|item| item["issue"] == "person_registry_name_conflict"));
     cadastral_before_payroll(
         pool,
+        worker,
         config,
         app,
         &after,
@@ -734,6 +752,7 @@ async fn cadastral_recovery(pool: &PgPool, config: &Config, app: &Router) {
 
 async fn cadastral_before_payroll(
     pool: &PgPool,
+    worker: &PgPool,
     config: &Config,
     app: &Router,
     baseline: &Value,
@@ -755,13 +774,13 @@ async fn cadastral_before_payroll(
             .replace(">00000000000<", ">00200000000<")
     };
     for xml in documents {
-        submit(pool, config, app, other_company(xml).as_bytes()).await;
+        submit(worker, config, app, other_company(xml).as_bytes()).await;
     }
     assert_eq!(
         person_name(pool, "00200000000").await.as_deref(),
         Some("Nome fictício confirmado")
     );
-    submit(pool, config, app, other_company(payroll).as_bytes()).await;
+    submit(worker, config, app, other_company(payroll).as_bytes()).await;
     let report = consult(pool, company).await;
     assert_eq!(report["totals"], baseline["totals"]);
     assert_eq!(report["workers"][0]["name"], baseline["workers"][0]["name"]);

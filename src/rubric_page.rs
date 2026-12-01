@@ -272,9 +272,9 @@ impl Screen {
             if let Some(preview) = self.preview.get_untracked() {
                 self.task(async move {
                     #[derive(serde::Serialize)]
-                    struct Review { rows: Vec<PreviewRow>, confirm: bool }
+                    struct Review { revision:u64, rows: Vec<PreviewRow>, confirm: bool }
                     let result = api::post(&format!("/api/esocial/rubricas/revisoes/{}",preview.id),
-                        &Review { rows:preview.rows, confirm:_confirm }).await?;
+                        &Review { revision:preview.revision, rows:preview.rows, confirm:_confirm }).await?;
                     if self.preview.is_disposed() {return Ok(());}
                     if _confirm {
                         self.preview.set(None);

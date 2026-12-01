@@ -849,6 +849,8 @@ fn error_label(code: &str) -> &'static str {
         "busy" => "Há envios em andamento. Tente novamente em instantes.",
         "upload_timeout" | "upload_interrupted" => "O envio foi interrompido.",
         "interrupted" => "O processamento foi interrompido.",
+        "write_conflict" => "Outro processamento bloqueou a alteração. Revise os dados e tente novamente.",
+        "write_unconfirmed" => "Não foi possível confirmar a alteração. Confira o histórico antes de tentar novamente.",
         "database_unavailable" => {
             "Não foi possível acessar os dados. Tente novamente ou avise o suporte."
         }
@@ -856,6 +858,7 @@ fn error_label(code: &str) -> &'static str {
         "cadastral_reconciliation_limit" => "O conjunto cadastral excede o limite de reconciliação.",
         "cannot_reprocess" => "Já existe um reprocessamento em andamento para esta origem.",
         "publication_unavailable" => "O resultado estará disponível após a conclusão.",
+        "waiting_authorization" => "Aguardando revisão e autorização da origem.",
         "batch_unavailable" => "O lote não está mais disponível para alterações.",
         "batch_incomplete" => "O lote ainda não está pronto para ser confirmado.",
         "batch_cancelled" => "O envio deste lote foi cancelado.",
@@ -917,7 +920,7 @@ mod browser {
     }
 
     fn guard(request: RequestBuilder) -> RequestBuilder {
-        request.header("x-esocial-request", "1")
+        crate::csrf_header(request.header("x-esocial-request", "1"))
     }
 
     async fn check(response: Response) -> Result<Response, String> {

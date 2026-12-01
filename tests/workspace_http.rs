@@ -91,6 +91,7 @@ fn zip(name: &str, bytes: &[u8]) -> Vec<u8> {
 async fn stages_a_whole_batch_and_resolves_only_the_selected_declaration() {
     let owner = pool("WORKSPACE_TEST_OWNER").await;
     let runtime = pool("WORKSPACE_TEST_URL").await;
+    let worker = pool("WORKSPACE_TEST_WORKER").await;
     sqlx::raw_sql(
         "
       INSERT INTO core.companies(legal_name) VALUES ('Empresa fictícia A'),('Empresa fictícia B');
@@ -104,6 +105,7 @@ async fn stages_a_whole_batch_and_resolves_only_the_selected_declaration() {
     .await
     .unwrap();
     identity::seed(&owner, false).await;
+    identity::approve_synthetic_sources(&owner).await;
     let config = ingest_jobs::Config::from_env(None).unwrap();
     let app: Router = ingest_jobs::routes(runtime.clone(), Some(config.clone()))
         .merge(pending_http::routes(runtime.clone()))
@@ -156,7 +158,7 @@ async fn stages_a_whole_batch_and_resolves_only_the_selected_declaration() {
         2
     );
     for _ in 0..2 {
-        ingest_jobs::run(runtime.clone(), config.clone(), true)
+        ingest_jobs::run(worker.clone(), config.clone(), true)
             .await
             .unwrap();
     }

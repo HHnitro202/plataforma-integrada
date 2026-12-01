@@ -2,6 +2,7 @@ mod accounts;
 mod crypto;
 mod guard;
 mod session;
+pub(crate) mod transaction;
 
 pub use accounts::provision;
 pub use guard::{protect, routes, VerifiedOrigin};
@@ -97,7 +98,11 @@ pub struct Principal {
 }
 
 impl Principal {
-    pub async fn scope(&self, db: &PgPool, permission: &str) -> Result<Vec<i64>> {
+    pub async fn scope<'e>(
+        &self,
+        db: impl sqlx::PgExecutor<'e>,
+        permission: &str,
+    ) -> Result<Vec<i64>> {
         Ok(sqlx::query_scalar(
             "SELECT DISTINCT cr.company_id FROM auth.company_roles cr
              JOIN auth.role_permissions rp ON rp.role=cr.role
@@ -108,6 +113,7 @@ impl Principal {
                  AND s.credential_version=u.credential_version AND s.idle_until>clock_timestamp()
                  AND s.absolute_until>clock_timestamp())
              AND EXISTS (SELECT FROM auth.company_roles a JOIN auth.role_permissions ap ON ap.role=a.role
+               JOIN auth.permissions access ON access.code=ap.permission AND NOT access.global_only
                WHERE a.user_id=cr.user_id AND a.company_id=cr.company_id AND ap.permission='companies.access')",
         ).bind(self.user_id).bind(permission).bind(self.session_id).fetch_all(db).await?)
     }
@@ -157,7 +163,12 @@ impl Principal {
     }
 }
 
-async fn global(db: &PgPool, user: Uuid, session: Uuid, permission: &str) -> Result<bool> {
+async fn global<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    user: Uuid,
+    session: Uuid,
+    permission: &str,
+) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM auth.global_roles a JOIN auth.role_permissions rp ON rp.role=a.role
          JOIN auth.permissions p ON p.code=rp.permission AND p.global_only
@@ -190,6 +201,30 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+pub(crate) const WRITE_CONFLICT: &str =
+    "Outro processamento bloqueou a alteração. Revise os dados e tente novamente.";
+pub(crate) const WRITE_UNAVAILABLE: &str =
+    "Não foi possível confirmar a alteração. Confira o registro antes de tentar novamente.";
+
+pub(crate) fn mutation_error(error: &sqlx::Error) -> Option<(StatusCode, &'static str)> {
+    match error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .as_deref()
+    {
+        Some("55P03" | "40P01" | "40001") => Some((StatusCode::CONFLICT, WRITE_CONFLICT)),
+        Some("57014" | "25P04") => Some((StatusCode::SERVICE_UNAVAILABLE, WRITE_UNAVAILABLE)),
+        _ if matches!(
+            error,
+            sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::PoolTimedOut
+        ) =>
+        {
+            Some((StatusCode::SERVICE_UNAVAILABLE, WRITE_UNAVAILABLE))
+        }
+        _ => None,
+    }
+}
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (status, message) = match self {
@@ -201,7 +236,8 @@ impl IntoResponse for Error {
             Self::Password => (StatusCode::BAD_REQUEST, "Use uma senha de 15 a 1024 caracteres, com até 1024 bytes."),
             Self::Input => (StatusCode::BAD_REQUEST, "Confira os dados informados."),
             Self::Conflict => (StatusCode::CONFLICT, "A alteração deixaria a plataforma sem administrador recuperável ou conflita com um cadastro existente."),
-            Self::Database(_) | Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "A plataforma está temporariamente indisponível."),
+            Self::Database(ref error) => mutation_error(error).unwrap_or((StatusCode::SERVICE_UNAVAILABLE, "A plataforma está temporariamente indisponível.")),
+            Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "A plataforma está temporariamente indisponível."),
         };
         (
             status,
@@ -228,8 +264,8 @@ pub async fn audit_change(
     company: Option<i64>,
     job: Option<i64>,
 ) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO audit.events(actor_id,actor_kind,action,resource,target,company_id,outcome,request_id,job_id)
-                 VALUES($1,'user',$2,$3,$4,$5,'success',$6,$7)")
+    sqlx::query("INSERT INTO audit.events(actor_id,actor_kind,action,resource,target,company_id,outcome,request_id,job_id,scope_kind,company_scope)
+                 VALUES($1,'user',$2,$3,$4,$5,'success',$6,$7, CASE WHEN $5 IS NOT NULL THEN 'companies' WHEN $3 IN ('access','user','session','catalog','profile','rubric','person') THEN 'platform' ELSE 'unknown' END, CASE WHEN $5 IS NOT NULL THEN ARRAY[$5] ELSE ARRAY[]::bigint[] END)")
         .bind(who.user_id).bind(action).bind(resource).bind(target).bind(company)
         .bind(who.request_id).bind(job).execute(&mut **tx).await?;
     Ok(())
@@ -243,8 +279,8 @@ async fn audit_denial(
     outcome: &str,
 ) {
     let _ = sqlx::query(
-        "INSERT INTO audit.events(actor_id,actor_kind,action,resource,outcome,request_id)
-                        VALUES($1,$2,$3,'access',$4,$5)",
+        "INSERT INTO audit.events(actor_id,actor_kind,action,resource,outcome,request_id,scope_kind)
+                        VALUES($1,$2,$3,'access',$4,$5,'platform')",
     )
     .bind(who.map(|p| p.user_id))
     .bind(if who.is_some() { "user" } else { "anonymous" })
