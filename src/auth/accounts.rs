@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 mod administration;
 mod pages;
-pub use administration::provision;
+pub use administration::{bootstrap_admin, provision};
 pub(super) use pages::denied_page;
 
 pub fn routes<S: Clone + Send + Sync + 'static>(service: Service) -> Router<S> {
@@ -45,6 +45,10 @@ fn normalized(login: &str) -> Option<String> {
         && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
         && bytes.all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b)))
     .then_some(login)
+}
+
+fn new_username(login: &str) -> Option<String> {
+    normalized(login).filter(|login| !login.contains('@'))
 }
 
 async fn limit(pool: &PgPool, action: &str, account: &str, source: std::net::IpAddr) -> Result<()> {
@@ -114,7 +118,7 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<Login>,
 ) -> Result<Response> {
-    pages::check_entry(&headers, &form.csrf)?;
+    pages::check_entry(&service, &headers, &form.csrf)?;
     let login = normalized(&form.login).unwrap_or_default();
     limit(&service.pool, "login", &login, entry.source).await?;
     let account: Option<(Uuid, i64, Option<String>)> = sqlx::query_as(
@@ -149,11 +153,9 @@ async fn login(
         .collect::<Vec<_>>(),
     )
     .await?;
-    let active: Option<Uuid> = sqlx::query_scalar("SELECT id FROM auth.users WHERE id=$1 AND credential_version=$2 AND disabled_at IS NULL FOR UPDATE")
+    let active: Option<bool> = sqlx::query_scalar("SELECT must_change_password FROM auth.users WHERE id=$1 AND credential_version=$2 AND disabled_at IS NULL FOR UPDATE")
         .bind(user).bind(version).fetch_optional(&mut *tx).await?;
-    if active.is_none() {
-        return Err(Error::Authentication);
-    }
+    let must_change_password = active.ok_or(Error::Authentication)?;
     if let Some(hash) = upgrade {
         sqlx::query("UPDATE auth.users SET password_phc=$2 WHERE id=$1 AND password_phc=$3")
             .bind(user)
@@ -162,7 +164,12 @@ async fn login(
             .execute(&mut *tx)
             .await?;
     }
-    let mut response = Redirect::to("/").into_response();
+    let mut response = Redirect::to(if must_change_password {
+        "/conta/senha"
+    } else {
+        "/"
+    })
+    .into_response();
     if let Some(Extension(who)) = old {
         sqlx::query("UPDATE auth.sessions SET revoked_at=clock_timestamp() WHERE id=$1 AND revoked_at IS NULL")
             .bind(who.session_id).execute(&mut *tx).await?;
@@ -173,6 +180,7 @@ async fn login(
         user_id: user,
         session_id,
         login,
+        must_change_password,
         csrf_digest: Vec::new(),
         request_id: entry.request,
     };
@@ -198,8 +206,20 @@ async fn logout(
     audit_change(&mut tx, &who, "logout", "session", None, None, None).await?;
     tx.commit().await?;
     let mut response = Redirect::to("/entrar").into_response();
-    session::set_cookie(response.headers_mut(), session::COOKIE, "", 0, false)?;
-    session::set_cookie(response.headers_mut(), session::CSRF, "", 0, true)?;
+    session::set_cookie(
+        &service,
+        response.headers_mut(),
+        session::Cookie::Session,
+        "",
+        0,
+    )?;
+    session::set_cookie(
+        &service,
+        response.headers_mut(),
+        session::Cookie::Csrf,
+        "",
+        0,
+    )?;
     Ok(response)
 }
 
@@ -253,7 +273,7 @@ async fn change_password(
     let mut tx = super::transaction::begin(&service.pool).await?;
     who.guard(&mut tx, None).await?;
     let updated: Option<i64> = sqlx::query_scalar(
-        "UPDATE auth.users SET password_phc=$3,credential_version=credential_version+1
+        "UPDATE auth.users SET password_phc=$3,must_change_password=false,credential_version=credential_version+1
       WHERE id=$1 AND credential_version=$2 AND disabled_at IS NULL RETURNING credential_version",
     )
     .bind(who.user_id)
@@ -300,7 +320,7 @@ async fn activate(
     headers: HeaderMap,
     Form(form): Form<Activation>,
 ) -> Result<Response> {
-    pages::check_entry(&headers, &form.csrf)?;
+    pages::check_entry(&service, &headers, &form.csrf)?;
     limit(&service.pool, "activation", "", entry.source).await?;
     if !crypto::canonical_token(&form.token) {
         return Err(Error::Authentication);
@@ -335,7 +355,7 @@ async fn activate(
     .await?
     .ok_or(Error::Authentication)?;
     sqlx::query(
-        "UPDATE auth.users SET password_phc=$2,credential_version=credential_version+1 WHERE id=$1",
+        "UPDATE auth.users SET password_phc=$2,must_change_password=false,credential_version=credential_version+1 WHERE id=$1",
     )
     .bind(user)
     .bind(hash)
@@ -347,6 +367,7 @@ async fn activate(
         user_id: user,
         session_id: Uuid::nil(),
         login: String::new(),
+        must_change_password: false,
         csrf_digest: Vec::new(),
         request_id: entry.request,
     };

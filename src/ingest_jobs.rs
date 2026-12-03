@@ -35,6 +35,10 @@ pub struct StartupMode {
 }
 
 impl StartupMode {
+    pub fn is_development(self) -> bool {
+        self.development_storage
+    }
+
     pub fn detect(explicit_dev: bool) -> Result<Self> {
         let environment = crate::config::setting("LEPTOS_ENV")?;
         Self::resolve(

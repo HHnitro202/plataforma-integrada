@@ -1,15 +1,19 @@
 mod accounts;
 mod crypto;
 mod guard;
+mod network;
 mod session;
 pub(crate) mod transaction;
 
-pub use accounts::provision;
+pub use self::guard::reload_route;
+pub use accounts::{bootstrap_admin, provision};
+pub use crypto::read_bootstrap_password;
 pub use guard::{protect, routes, VerifiedOrigin};
+pub use network::{Network, TransportMode};
 mod policy;
 
 use axum::{
-    http::{header, StatusCode, Uri},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
 use sqlx::{PgPool, Postgres, Transaction};
@@ -22,62 +26,112 @@ pub struct Service {
     pool: PgPool,
     origin: String,
     authority: String,
-    proxy: Option<IpAddr>,
-    proxy_secret: Option<String>,
+    transport: Transport,
+    clients: Option<Vec<ipnet::IpNet>>,
+    development_reload: bool,
 
     idle: i32,
     absolute: i32,
     slots: Arc<Semaphore>,
 }
 
+#[derive(Clone)]
+enum Transport {
+    Proxy { peer: IpAddr, secret: String },
+    Direct(TransportMode),
+}
+
 impl Service {
-    pub fn from_env(pool: PgPool) -> anyhow::Result<Self> {
-        let origin = crate::config::setting("PLATFORM_AUTH_ORIGIN")?
-            .unwrap_or_else(|| "https://localhost:8443".into());
-        let proxy = crate::config::setting("PLATFORM_TRUSTED_PROXY")?
-            .map(|value| value.parse())
-            .transpose()?;
-        let proxy_secret = crate::config::setting("PLATFORM_PROXY_SECRET")?;
-        let idle = duration_setting("PLATFORM_SESSION_IDLE_SECONDS", 3_600)?;
-        let absolute = duration_setting("PLATFORM_SESSION_ABSOLUTE_SECONDS", 43_200)?;
-        Self::new(pool, origin, proxy.zip(proxy_secret), idle, absolute)
+    pub fn from_network(pool: PgPool, network: &Network) -> anyhow::Result<Self> {
+        let transport = match network.mode {
+            TransportMode::Proxy => {
+                let peer = crate::config::setting("PLATFORM_TRUSTED_PROXY")?
+                    .map(|value| value.parse())
+                    .transpose()?;
+                let secret = crate::config::setting("PLATFORM_PROXY_SECRET")?;
+                Self::proxy(peer.zip(secret))?
+            }
+            mode => Transport::Direct(mode),
+        };
+        Self::with_transport(
+            pool,
+            network.origin.clone(),
+            transport,
+            network.clients.clone(),
+            network.reload_addr.is_some(),
+            duration_setting("PLATFORM_SESSION_IDLE_SECONDS", 3_600)?,
+            duration_setting("PLATFORM_SESSION_ABSOLUTE_SECONDS", 43_200)?,
+        )
     }
 
     pub fn new(
         pool: PgPool,
         origin: String,
-        transport: Option<(IpAddr, String)>,
+        proxy: Option<(IpAddr, String)>,
         idle: i32,
         absolute: i32,
     ) -> anyhow::Result<Self> {
-        let uri: Uri = origin.parse()?;
-        let authority = uri
-            .authority()
-            .ok_or_else(|| anyhow::anyhow!("Set a canonical HTTPS PLATFORM_AUTH_ORIGIN"))?;
-        anyhow::ensure!(
-            uri.scheme_str() == Some("https")
-                && origin == format!("https://{authority}")
-                && !authority.as_str().contains('@'),
-            "Set PLATFORM_AUTH_ORIGIN to a canonical HTTPS origin with no path"
-        );
-        let (proxy, proxy_secret) = match transport {
-            Some((peer, secret)) if peer.is_loopback() && crypto::canonical_token(&secret) => (Some(peer), Some(secret)),
+        Self::with_transport(
+            pool,
+            origin,
+            Self::proxy(proxy)?,
+            None,
+            false,
+            idle,
+            absolute,
+        )
+    }
+
+    fn proxy(proxy: Option<(IpAddr, String)>) -> anyhow::Result<Transport> {
+        match proxy {
+            Some((peer, secret)) if peer.is_loopback() && crypto::canonical_token(&secret) =>
+                Ok(Transport::Proxy { peer, secret }),
             _ => anyhow::bail!("Set PLATFORM_TRUSTED_PROXY to a loopback IP and PLATFORM_PROXY_SECRET to 64 lowercase hexadecimal characters"),
+        }
+    }
+
+    fn with_transport(
+        pool: PgPool,
+        origin: String,
+        transport: Transport,
+        clients: Option<Vec<ipnet::IpNet>>,
+        development_reload: bool,
+        idle: i32,
+        absolute: i32,
+    ) -> anyhow::Result<Self> {
+        let mode = match transport {
+            Transport::Proxy { .. } => TransportMode::Proxy,
+            Transport::Direct(mode) => mode,
         };
+        let uri = network::parse_origin(&origin, mode)?;
         anyhow::ensure!(
             idle > 0 && absolute >= idle,
             "Invalid session expiration configuration"
         );
         Ok(Self {
             pool,
-            authority: authority.to_string(),
+            authority: uri
+                .authority()
+                .expect("validated origin authority")
+                .to_string(),
             origin,
-            proxy,
-            proxy_secret,
+            transport,
+            clients,
+            development_reload,
             idle,
             absolute,
             slots: Arc::new(Semaphore::new(4)),
         })
+    }
+
+    fn secure_cookies(&self) -> bool {
+        !matches!(self.transport, Transport::Direct(TransportMode::Http))
+    }
+
+    fn client_allowed(&self, ip: IpAddr) -> bool {
+        self.clients
+            .as_ref()
+            .is_none_or(|clients| clients.iter().any(|net| net.contains(&ip.to_canonical())))
     }
 }
 
@@ -93,6 +147,8 @@ pub struct Principal {
     pub user_id: Uuid,
     pub session_id: Uuid,
     pub login: String,
+    #[sqlx(default)]
+    must_change_password: bool,
     csrf_digest: Vec<u8>,
     pub request_id: Uuid,
 }

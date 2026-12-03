@@ -1,6 +1,7 @@
 #[cfg(feature = "ssr")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    use anyhow::Context;
     use axum::{http::StatusCode, middleware, routing::get, Router};
     use leptos::prelude::*;
     use leptos_axum::{generate_route_list, LeptosRoutes};
@@ -24,10 +25,19 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&check)?);
             return Ok(());
         },
-        Some("--migrate") if args.len() == 1 => {
+        Some("--migrate") if args.len() == 1 || args.get(1).map(String::as_str) == Some("--bootstrap-admin") && args.len() == 2 => {
+            let bootstrap_hash = if args.len() == 2 {
+                Some(auth::read_bootstrap_password()?)
+            } else {
+                None
+            };
             let pool = db::connect().await?;
             sqlx::migrate!("./migrations").run(&pool).await?;
             println!("Database migrations complete");
+            if let Some(hash) = bootstrap_hash {
+                auth::bootstrap_admin(&pool, hash).await?;
+                println!("Created username admin. Change its temporary password at first login.");
+            }
             return Ok(());
         },
         Some(mode @ ("--provision-admin" | "--recover-admin")) if args.len() == 2 => {
@@ -41,17 +51,20 @@ async fn main() -> anyhow::Result<()> {
         },
         Some("--dev") if args.len() == 1 => explicit_dev = true,
         None => {},
-        _ => anyhow::bail!("usage: platform-web [--dev | --migrate | --worker [--once] | --inspect-zip FILE | --check-bulk-payroll FROM TO [EMPLOYER_TYPE EMPLOYER_NUMBER ENVIRONMENT] | --preview-payroll FILE --competence YYYY-MM --matricula NUMBER [--additional-rate DECIMAL]]"),
+        _ => anyhow::bail!("usage: platform-web [--dev | --migrate [--bootstrap-admin] | --worker [--once] | --inspect-zip FILE | --check-bulk-payroll FROM TO [EMPLOYER_TYPE EMPLOYER_NUMBER ENVIRONMENT] | --preview-payroll FILE --competence YYYY-MM --matricula NUMBER [--additional-rate DECIMAL]]"),
     }
 
     let conf = get_configuration(None)?;
-    let options = conf.leptos_options;
-    let addr = options.site_addr;
+    let mut options = conf.leptos_options;
     let mode = ingest_jobs::StartupMode::detect(explicit_dev)?;
-    let development_wildcard = mode.run_worker && addr.is_ipv4() && addr.ip().is_unspecified();
-    if !addr.ip().is_loopback() && !development_wildcard {
-        anyhow::bail!("Bind to loopback or use 0.0.0.0 with the development server");
-    }
+    let network = auth::Network::from_env(
+        options.site_addr,
+        options.reload_port,
+        std::env::var_os("LEPTOS_WATCH").is_some(),
+        mode.is_development(),
+    )?;
+    let tls = network.tls_config().await?;
+    let addr = network.addr;
     db::install(db::connect_lazy()?)?;
     let ingestion = match ingest_jobs::Config::load(Some(options.site_root.as_ref()), mode) {
         Ok(config) => Some(config),
@@ -62,8 +75,13 @@ async fn main() -> anyhow::Result<()> {
     };
     let pool = db::pool()?.clone();
     let routes = generate_route_list(App);
-    let access = auth::Service::from_env(pool.clone())?;
-    let app = Router::new()
+    let access = auth::Service::from_network(pool.clone(), &network)?;
+    let mut app = Router::new();
+    if let Some(reload_addr) = network.reload_addr {
+        options.reload_external_port = Some(u32::from(network.external_port));
+        app = app.merge(auth::reload_route(reload_addr));
+    }
+    let app = app
         .merge(auth::routes(access.clone()))
         .merge(ingest_jobs::routes(pool.clone(), ingestion.clone()))
         .merge(platform_web::pending_http::routes(db::pool()?.clone()))
@@ -86,49 +104,60 @@ async fn main() -> anyhow::Result<()> {
         })
         .fallback(leptos_axum::file_and_error_handler(shell))
         .layer(middleware::from_fn_with_state(access, auth::protect))
-        .layer(middleware::from_fn(require_loopback_for_app))
         .with_state(options);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Bootstrap listening on http://{addr}");
-    let web = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    );
-    if let (true, Some(ingestion)) = (mode.run_worker, ingestion) {
-        let worker_pool = db::worker_connection().await?;
-        println!("Starting eSocial import processor with the development web server");
-        tokio::select! {
-            result = web => result?,
-            result = ingest_jobs::run(worker_pool, ingestion, false) => result?,
+    let web = async {
+        if let Some(tls) = tls {
+            let listener =
+                std::net::TcpListener::bind(addr).context("Cannot bind HTTPS listener")?;
+            listener.set_nonblocking(true)?;
+            println!("Bootstrap listening on https://{addr}");
+            axum_server::tls_rustls::from_tcp_rustls(listener, tls)?
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await?;
+        } else {
+            if network.mode == auth::TransportMode::Http {
+                eprintln!("WARNING: Direct HTTP sends credentials and session traffic without encryption. Use only on an isolated development or test network.");
+            }
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            println!("Bootstrap listening on http://{addr}");
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await?;
         }
-    } else {
-        web.await?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "ssr")]
-async fn require_loopback_for_app(
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::{
-        http::{Method, StatusCode},
-        response::IntoResponse,
+        Ok::<(), anyhow::Error>(())
     };
-
-    let health_probe = request.uri().path() == "/health/live"
-        && matches!(*request.method(), Method::GET | Method::HEAD);
-    if peer.ip().is_loopback() || health_probe {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::FORBIDDEN,
-            "Acesso à plataforma restrito a conexões locais e ao túnel SSH.",
-        )
-            .into_response()
+    tokio::pin!(web);
+    if let (true, Some(ingestion)) = (mode.run_worker, ingestion) {
+        let processor = async {
+            match db::optional_worker_connection().await {
+                Ok(Some(worker_pool)) => {
+                    println!("Starting eSocial import processor with the development web server");
+                    Some(ingest_jobs::run(worker_pool, ingestion, false).await)
+                }
+                Ok(None) => {
+                    println!("eSocial import processor is unavailable: configure a dedicated worker database login to enable background processing.");
+                    None
+                }
+                Err(error) => {
+                    eprintln!("eSocial import processor unavailable: {error}");
+                    None
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut web => return result,
+            result = processor => {
+                if let Some(result) = result {
+                    // Let the active worker join its tasks before stopping the web listener.
+                    return result;
+                }
+            }
+        }
     }
+    web.await?;
+    Ok(())
 }
 
 #[cfg(feature = "ssr")]

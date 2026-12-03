@@ -1,0 +1,50 @@
+:root {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #17283d;
+  background: #f3f6fa;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: #285d92; }
+
+.auth-page {
+  max-width: 60rem;
+  margin: clamp(1rem, 5vw, 3rem) auto;
+  padding: clamp(1rem, 4vw, 2rem);
+  width: calc(100% - 2rem);
+  border: 1px solid #dce5ee;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.auth-page nav { margin-bottom: 1.4rem; color: #586d83; }
+.auth-page h1 { margin: 0 0 1rem; font-size: 1.65rem; line-height: 1.2; }
+.auth-page p { line-height: 1.5; }
+.auth-page form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .75rem;
+  margin-block: 1rem;
+}
+
+.auth-page label { display: grid; gap: .3rem; max-width: 100%; }
+.auth-page :is(input, select, button) {
+  min-width: 0;
+  padding: .55rem .7rem;
+  border: 1px solid #adbfd1;
+  border-radius: 6px;
+  font: inherit;
+}
+.auth-page button { background: #285d92; color: #fff; border-color: #285d92; cursor: pointer; }
+.auth-page :focus-visible { outline: 3px solid #79b5f5; outline-offset: 2px; }
+.auth-page [role="alert"] { color: #9b2121; }
+.auth-page details { padding: .75rem 0; border-bottom: 1px solid #dce5ee; }
+.auth-page output { overflow-wrap: anywhere; }
+
+.auth-page:has(form[action="/entrar"], form[action="/ativar-conta"]) { max-width: 28rem; }
+.auth-page :is(form[action="/entrar"], form[action="/ativar-conta"]) {
+  display: grid;
+  align-items: stretch;
+}

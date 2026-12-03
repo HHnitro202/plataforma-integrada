@@ -8,7 +8,7 @@ Initial source for the unified accounting platform. Application code is Rust: Le
 - Initial PostgreSQL migrations for shared companies and persistent jobs; reserved eSocial schema.
 - Atomic `system.probe` job and unattended worker; real payroll job handlers, retries and leases are future work.
 - Read-only nested ZIP/XML inventory command. It does not import personal data, validate eSocial signatures or acceptance, resolve receipts/retifications/exclusions, or calculate overtime.
-- No authentication or production access controls yet. Web server refuses non-loopback binds. Do not reverse-proxy it, expose it to a LAN, or store payroll data in this development database.
+- The [LAN development launcher](docs/remote-development.md) supports direct HTTP for isolated testing and native HTTPS for authorized clients. Trusted reverse proxies remain an option.
 - Overtime consultation exports an XLSX with editable rubric switches, worker worksheets, totals, and the applied reporting query.
 - **Build status:** source prepared and static checks performed; no Rust toolchain, PostgreSQL server, or external dependency download was available in the authoring environment. Rust tests, WASM build, SQL execution and live services remain unverified. No Cargo.lock is included because dependencies could not be resolved. Generate and commit it on the first successful build.
 - The confidential source ZIP and reference XLSX are deliberately not bundled. Keep them out of version control.
@@ -318,7 +318,7 @@ Apply the current migrations with the database-owner migration command. Stop any
 cargo leptos watch
 ```
 
-The watcher starts the import processor with the web app. `cargo leptos watch -- --dev` is also supported. Installed production services set `LEPTOS_ENV=PROD` and run their own worker service.
+The watcher starts the import processor with the web app if the dedicated worker login is configured. `cargo leptos watch -- --dev` is also supported. Installed production services set `LEPTOS_ENV=PROD` and run their own worker service.
 
 Development creates `./storage/esocial` locally with `0700` permissions and keeps it outside the private regression fixtures. The directory is ignored by Git. Set `ESOCIAL_STORAGE_DIR` in `.env` or the environment to override it. Relative paths resolve from the application's working directory. If earlier imports used another directory, keep that override to retain access to their source files. Stop any standalone development worker before starting the unified command. Point `ESOCIAL_IMPORT_DIR` at a separate read-only source directory if you need the server-file picker.
 
@@ -402,7 +402,7 @@ cargo test -p platform-web --features ssr --locked --test consultation_http -- -
 
 ## Identity feature branch
 
-This worktree requires the loopback HTTPS proxy described in [Identity setup](docs/multi-user-identity.md). Start the app and existing development worker with `cargo leptos watch` after configuring the proxy proof and migrating an isolated database. Open the configured HTTPS origin. Keep office access restricted while later multi-user rollout gates remain open.
+Use the [authenticated LAN development launcher](docs/remote-development.md) for authorized desktop access, or the [loopback HTTPS setup](docs/multi-user-identity.md). Both require authentication. The development watcher starts a worker when dedicated worker credentials are configured. Keep production access restricted while later multi-user rollout gates remain open.
 
 ## Identity remediation branch
 

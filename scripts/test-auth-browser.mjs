@@ -1,17 +1,29 @@
-// Requires a disposable identity_test server, Chromium's debugger and Node 20+.
+// Requires a disposable identity_* database, Chromium's debugger and Node 20+.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { writeFile, unlink } from 'node:fs/promises';
 const origin = process.env.IDENTITY_TEST_ORIGIN;
+const url = new URL(origin);
+assert.equal(url.origin, origin);
+assert.match(url.protocol, /^https?:$/);
+assert.match(url.hostname, /^(?:localhost|127\.0\.0\.1|192\.168\.\d+\.\d+)$/);
+const secure = url.protocol === 'https:';
+const cookies = secure ?
+  {session:'__Host-platform', csrf:'__Host-platform-csrf', entry:'__Host-platform-entry'} :
+  {session:'platform-dev-session', csrf:'platform-dev-csrf', entry:'platform-dev-entry'};
+const database = process.env.IDENTITY_TEST_DATABASE || 'identity_test';
+const pgPort = process.env.IDENTITY_TEST_PG_PORT || '55489';
+assert.match(database, /^identity_(?:test|http|https|proxy)$/);
+assert.match(pgPort, /^\d{1,5}$/);
 const debuggerUrl = process.env.IDENTITY_TEST_CDP;
 const bootstrap = process.env.IDENTITY_TEST_ENROLLMENT;
 const socketDir = process.env.IDENTITY_TEST_PG_SOCKET;
 assert.match(socketDir, /\/multi-user-tools\/socket$/);
 function db(sql) {
-  return execFileSync('psql', ['-h', socketDir, '-p', '55489', '-U', 'platform_owner', '-d', 'identity_test',
+  return execFileSync('psql', ['-h', socketDir, '-p', pgPort, '-U', 'platform_owner', '-d', database,
     '-Atq', '-v', 'ON_ERROR_STOP=1', '-c', sql], { encoding: 'utf8' }).trim();
 }
-assert.match(origin, /^https:\/\/localhost:[0-9]+$/);
 assert.match(debuggerUrl, /^http:\/\/127\.0\.0\.1:[0-9]+$/);
 assert.match(bootstrap, /^[0-9a-f]{64}$/);
 
@@ -77,7 +89,7 @@ async function browser() {
     return evalPage(`(async () => {
       const options = ${JSON.stringify(options)};
       const headers = { 'x-esocial-request': '1' };
-      const csrf = document.cookie.split(';').map(c => c.trim()).find(c => c.startsWith('__Host-platform-csrf='))?.split('=')[1];
+      const csrf = document.cookie.split(';').map(c => c.trim()).find(c => c.startsWith(${JSON.stringify(cookies.csrf + '=')}))?.split('=')[1];
       if (options.csrf !== undefined || csrf) headers['x-platform-csrf'] = options.csrf ?? csrf;
       if (options.method === 'POST' && !options.json && options.body && !('csrf' in options.body)) options.body.csrf = csrf;
       if (options.json) headers['content-type'] = 'application/json';
@@ -121,12 +133,39 @@ try {
   assert.match(unknown.text, /Não foi possível entrar/);
   assert.match(wrong.text, /Não foi possível entrar/);
   assert.equal((await login(first, 'alpha.admin', password)).url, '/');
-  const original = (await first.cookies()).find(c => c.name === '__Host-platform');
-  assert.equal(original.secure && original.httpOnly, true);
+  const original = (await first.cookies()).find(c => c.name === cookies.session);
+  assert.equal(original.secure, secure);
+  assert.equal(original.httpOnly, true);
+  const csrfCookie = (await first.cookies()).find(c => c.name === cookies.csrf);
+  const entryCookie = (await first.cookies()).find(c => c.name === cookies.entry);
+  assert.equal(csrfCookie.secure, secure);
+  assert.equal(csrfCookie.sameSite, 'Strict');
+  assert.equal(entryCookie.secure, secure);
+  assert.equal(entryCookie.httpOnly, true);
   assert.equal(original.sameSite, 'Lax');
   const rotated = await login(first, 'alpha.admin', password);
   assert.equal(rotated.url, '/');
-  assert.notEqual((await first.cookies()).find(c => c.name === '__Host-platform').value, original.value);
+  assert.notEqual((await first.cookies()).find(c => c.name === cookies.session).value, original.value);
+
+  if (process.env.IDENTITY_TEST_RELOAD === '1') {
+    await first.visit('/');
+    await first.evalPage('window.beforeTransportTestReload = true');
+    const fixture = 'public/identity-reload-' + process.pid + '.txt';
+    try {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      await writeFile(fixture, 'Fictional authenticated reload check');
+      let reloaded = false;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        try {
+          reloaded = await first.evalPage("location.pathname === '/' && document.readyState === 'complete' && !window.beforeTransportTestReload");
+          if (reloaded) break;
+        } catch {}
+      }
+      assert.equal(reloaded, true);
+      console.log('Authenticated hot reload passed at ' + origin);
+    } finally { await unlink(fixture).catch(() => {}); }
+  }
 
   const invitation = secretFrom(await act({ action: 'create', login: 'beta.office', company: 2 }));
   assert.equal(db("SELECT scope_kind||':'||cardinality(company_scope)||':'||(company_id IS NULL) FROM audit.events WHERE action='create' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'platform:0:true');
@@ -178,6 +217,33 @@ try {
   assert.equal(absentCpf.text, establishmentConflict.text);
   assert.equal((await second.call('/api/esocial/consulta/exportar/xlsx',
     { company_id: 1, first: '2026-01', last: '2026-01' })).status, 403);
+  if (process.env.IDENTITY_TEST_UI === '1') {
+    await second.visit('/empresas');
+    const ready = await second.evalPage(`new Promise(resolve => {
+      let attempt = 0;
+      const timer = setInterval(() => {
+        const choice = [...document.querySelectorAll('.registry-choice')]
+          .find(el => el.textContent.startsWith('Empresa fictícia B'));
+        const input = document.querySelector('input[name=legal_name]');
+        if (input?.value === 'Empresa fictícia B') {
+          clearInterval(timer);
+          resolve(true);
+        } else if (++attempt >= 50) {
+          clearInterval(timer);
+          resolve(false);
+        } else if (choice) {
+          choice.click();
+        }
+      }, 100);
+    })`);
+    assert.equal(ready, true);
+    await second.evalPage("const input = document.querySelector('input[name=legal_name]'); input.value = 'Fictional browser transport check'; input.form.requestSubmit()");
+    for (let attempt = 0; attempt < 30 && db('SELECT legal_name FROM core.companies WHERE id=2') !== 'Fictional browser transport check'; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert.equal(db('SELECT legal_name FROM core.companies WHERE id=2'), 'Fictional browser transport check');
+    console.log('Hydrated company form submitted independent CSRF proof at ' + origin);
+  }
   const forged = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
   assert.equal((await second.get('/api/esocial/import-jobs/' + forged + '/publication')).status, 403);
   assert.equal((await second.call('/api/registry/previews/' + forged + '/confirm', { revision: 1 })).status, 403);
@@ -299,7 +365,7 @@ try {
   db("INSERT INTO auth.global_roles SELECT id,'administrator' FROM auth.users WHERE login IN ('alpha.admin','gamma.office') ON CONFLICT DO NOTHING");
 
   function transaction() {
-    const child = spawn('psql', ['-h', socketDir, '-p', '55489', '-U', 'platform_owner', '-d', 'identity_test',
+    const child = spawn('psql', ['-h', socketDir, '-p', pgPort, '-U', 'platform_owner', '-d', database,
       '-Atq', '-v', 'ON_ERROR_STOP=1']);
     const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
     async function run(sql) {
@@ -350,7 +416,7 @@ try {
     assert.match(timedOut.text, /bloqueou a alteração/);
     assert.equal(activeName(), originalCompany);
     await first.evalPage(`(() => {
-      const csrf = document.cookie.split('; ').find(v => v.startsWith('__Host-platform-csrf=')).split('=')[1];
+      const csrf = document.cookie.split('; ').find(v => v.startsWith(${JSON.stringify(cookies.csrf + '=')})).split('=')[1];
       window.fixtureCancellation = new AbortController();
       fetch('/api/registry/companies', {method:'POST',signal:window.fixtureCancellation.signal,
         headers:{'content-type':'application/json','x-platform-csrf':csrf,'x-esocial-request':'1'},
@@ -454,7 +520,7 @@ try {
     assert.equal((await first.call(companyPath, {id:1, legal_name:'Fixture rejected by session revocation'})).status, 401);
   } finally { business.close(); revoke.close(); }
   console.log('Bounded lock waits, cancellation cleanup, deadlock rollback and both HTTP authorization orderings passed');
-  console.log('HTTPS Chromium authentication, rotation, scope, CSRF, revocation, disabling, reset, throttle, session expiry, audit rollback and concurrent demotion passed in two browser contexts');
+  console.log(url.protocol.toUpperCase().slice(0, -1) + ' Chromium authentication, rotation, scope, CSRF, revocation, disabling, reset, throttle, session expiry, audit rollback and concurrent demotion passed in two browser contexts');
 } finally {
   await first.close();
   await second.close();

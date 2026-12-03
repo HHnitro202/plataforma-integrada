@@ -37,22 +37,35 @@ pub fn hydrate() {
 pub mod ingest_jobs;
 mod ingest_page;
 
+#[cfg(any(feature = "hydrate", feature = "ssr"))]
+const SECURE_CSRF_COOKIE: &str = "__Host-platform-csrf";
+#[cfg(any(feature = "hydrate", feature = "ssr"))]
+const HTTP_CSRF_COOKIE: &str = "platform-dev-csrf";
+
 #[cfg(feature = "hydrate")]
 pub(crate) fn csrf_header(
     request: gloo_net::http::RequestBuilder,
 ) -> gloo_net::http::RequestBuilder {
     use wasm_bindgen::JsCast;
+    let cookie_name = match leptos::prelude::window()
+        .location()
+        .protocol()
+        .ok()
+        .as_deref()
+    {
+        Some("http:") => HTTP_CSRF_COOKIE,
+        Some("https:") => SECURE_CSRF_COOKIE,
+        _ => return request,
+    };
     let token = leptos::prelude::document()
         .dyn_into::<web_sys::HtmlDocument>()
         .ok()
         .and_then(|document| document.cookie().ok())
         .and_then(|cookies| {
-            cookies.split(';').find_map(|cookie| {
-                cookie
-                    .trim()
-                    .strip_prefix("__Host-platform-csrf=")
-                    .map(str::to_owned)
-            })
+            cookies
+                .split(';')
+                .filter_map(|cookie| cookie.trim().split_once('='))
+                .find_map(|(name, value)| (name == cookie_name).then(|| value.to_owned()))
         });
     if let Some(token) = token {
         request.header("x-platform-csrf", &token)

@@ -81,15 +81,24 @@ pub(crate) async fn probe(pool: &PgPool) -> std::result::Result<Option<i64>, sql
 }
 
 pub async fn worker_connection() -> Result<PgPool> {
+    optional_worker_connection()
+        .await?
+        .context("Configure PLATFORM_WORKER_DATABASE_URL for the restricted platform_worker login")
+}
+
+pub async fn optional_worker_connection() -> Result<Option<PgPool>> {
     let url = if let Some(directory) = std::env::var_os("CREDENTIALS_DIRECTORY") {
         let path = std::path::PathBuf::from(directory).join("worker-database-url");
-        tokio::fs::read_to_string(path)
-            .await
-            .context("Cannot read the worker database credential")?
+        match tokio::fs::read_to_string(path).await {
+            Ok(url) => Some(url),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("Cannot read the worker database credential"),
+        }
     } else {
-        crate::config::setting("PLATFORM_WORKER_DATABASE_URL")?.context(
-            "Configure PLATFORM_WORKER_DATABASE_URL for the restricted platform_worker login",
-        )?
+        crate::config::setting("PLATFORM_WORKER_DATABASE_URL")?
+    };
+    let Some(url) = url.filter(|url| !url.trim().is_empty()) else {
+        return Ok(None);
     };
     let pool = pool_options()
         .connect(url.trim())
@@ -108,5 +117,5 @@ pub async fn worker_connection() -> Result<PgPool> {
         allowed,
         "Worker requires the separate platform_worker role with no auth or audit access"
     );
-    Ok(pool)
+    Ok(Some(pool))
 }

@@ -56,6 +56,26 @@ fn hash(value: &str) -> Result<String> {
         .map_err(|_| Error::Unavailable)
 }
 
+/// Read the initial password from a private console wrapper or secret pipe.
+pub fn read_bootstrap_password() -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    anyhow::ensure!(
+        !stdin.is_terminal(),
+        "Supply a temporary administrator password via standard input from a private console"
+    );
+    let mut input = String::new();
+    stdin.lock().take(1027).read_to_string(&mut input)?;
+    let password = input.strip_suffix('\n').unwrap_or(&input);
+    anyhow::ensure!(
+        (8..=1024).contains(&password.chars().count())
+            && password.len() <= 1024
+            && !password.chars().any(char::is_control),
+        "Supply a temporary password of 8 to 1024 characters, up to 1024 bytes"
+    );
+    Ok(hash(password)?)
+}
+
 pub async fn new_hash(slots: Arc<Semaphore>, password: String) -> Result<String> {
     if !(15..=1024).contains(&password.chars().count()) || password.len() > 1024 {
         return Err(Error::Password);

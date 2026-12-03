@@ -23,9 +23,11 @@ pub fn help_link(topic: &str) -> String {
     )
 }
 
+const AUTH_STYLES: &str = include_str!("../../../style/auth.css");
+
 fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
-        r#"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} | Plataforma Integrada</title><link rel="stylesheet" href="/pkg/platform-web.css"></head><body><main class="auth-page"><nav aria-label="Conta"><a href="/">Visão geral</a> · <a href="/conta/senha">Alterar senha</a> · <a href="/conta/sessoes">Sessões ativas</a> · <a href="/ajuda">Ajuda</a></nav><h1>{title}</h1>{body}</main></body></html>"#
+        r#"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} | Plataforma Integrada</title><style>{AUTH_STYLES}</style></head><body><main class="auth-page"><nav aria-label="Conta"><a href="/">Visão geral</a> · <a href="/conta/senha">Alterar senha</a> · <a href="/conta/sessoes">Sessões ativas</a> · <a href="/ajuda">Ajuda</a></nav><h1>{title}</h1>{body}</main></body></html>"#
     ))
 }
 
@@ -35,7 +37,7 @@ pub fn denied_page() -> Response {
 
 fn login_body(csrf: &str, error: &str) -> String {
     format!(
-        r#"{error}<form method="post" action="/entrar"><input type="hidden" name="csrf" value="{csrf}"><label>Usuário <input name="login" autocomplete="username" maxlength="128" required autofocus></label><label>Senha <input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label><button type="submit">Entrar</button></form><p><a href="/ativar-conta">Ativar conta ou redefinir senha</a></p>"#
+        r#"{error}<form method="post" action="/entrar"><input type="hidden" name="csrf" value="{csrf}"><label>Nome de usuário <input name="login" autocomplete="username" maxlength="128" required autofocus></label><label>Senha <input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label><button type="submit">Entrar</button></form><p><a href="/ativar-conta">Ativar conta ou redefinir senha</a></p>"#
     )
 }
 
@@ -43,34 +45,44 @@ pub fn login_failed(csrf: &str) -> Response {
     (StatusCode::UNAUTHORIZED, page("Entrar", &login_body(&escape(csrf), "<p role=\"alert\">Não foi possível entrar. Confira os dados ou solicite acesso novamente.</p>"))).into_response()
 }
 
-pub async fn login(headers: HeaderMap) -> Result<Response> {
-    entry(headers, "Entrar", |token| login_body(token, ""))
+pub async fn login(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
+    entry(&service, headers, "Entrar", |token| login_body(token, ""))
 }
 
-pub async fn activation(headers: HeaderMap) -> Result<Response> {
-    entry(headers, "Ativar conta ou redefinir senha", |token| {
-        format!(
-            r#"<form method="post"><input type="hidden" name="csrf" value="{token}"><label>Código recebido <input name="token" maxlength="64" autocomplete="one-time-code" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="15" maxlength="1024" required></label><button type="submit">Salvar senha</button></form><p><a href="/entrar">Voltar para Entrar</a></p>"#
-        )
-    })
+pub async fn activation(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
+    entry(
+        &service,
+        headers,
+        "Ativar conta ou redefinir senha",
+        |token| {
+            format!(
+                r#"<form method="post" action="/ativar-conta"><input type="hidden" name="csrf" value="{token}"><label>Código recebido <input name="token" maxlength="64" autocomplete="one-time-code" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="15" maxlength="1024" required></label><button type="submit">Salvar senha</button></form><p><a href="/entrar">Voltar para Entrar</a></p>"#
+            )
+        },
+    )
 }
 
-fn entry(headers: HeaderMap, title: &str, body: impl FnOnce(&str) -> String) -> Result<Response> {
-    let token =
-        session::cookie(&headers, session::PRE_LOGIN).map_or_else(super::crypto::token, Ok)?;
+fn entry(
+    service: &Service,
+    headers: HeaderMap,
+    title: &str,
+    body: impl FnOnce(&str) -> String,
+) -> Result<Response> {
+    let token = session::cookie(service, &headers, session::Cookie::Entry)
+        .map_or_else(super::crypto::token, Ok)?;
     let mut response = page(title, &body(&token)).into_response();
     session::set_cookie(
+        service,
         response.headers_mut(),
-        session::PRE_LOGIN,
+        session::Cookie::Entry,
         &token,
         900,
-        true,
     )?;
     Ok(response)
 }
 
-pub fn check_entry(headers: &HeaderMap, token: &str) -> Result<()> {
-    if session::cookie(headers, session::PRE_LOGIN)
+pub fn check_entry(service: &Service, headers: &HeaderMap, token: &str) -> Result<()> {
+    if session::cookie(service, headers, session::Cookie::Entry)
         .is_some_and(|cookie| bool::from(cookie.as_bytes().ct_eq(token.as_bytes())))
     {
         Ok(())
@@ -79,8 +91,13 @@ pub fn check_entry(headers: &HeaderMap, token: &str) -> Result<()> {
     }
 }
 
-fn protect_forms(body: String, headers: &HeaderMap, who: &Principal) -> Result<String> {
-    let token = session::cookie(headers, session::CSRF).ok_or(Error::Session)?;
+fn protect_forms(
+    service: &Service,
+    body: String,
+    headers: &HeaderMap,
+    who: &Principal,
+) -> Result<String> {
+    let token = session::cookie(service, headers, session::Cookie::Csrf).ok_or(Error::Session)?;
     session::require_form_csrf(&token, who)?;
     Ok(body.replace(
         "</form>",
@@ -89,14 +106,21 @@ fn protect_forms(body: String, headers: &HeaderMap, who: &Principal) -> Result<S
 }
 
 pub async fn password(
+    State(service): State<Service>,
     headers: HeaderMap,
     Extension(who): Extension<Principal>,
 ) -> Result<Html<String>> {
     Ok(page(
         "Alterar senha",
         &protect_forms(
+            &service,
             format!(
-                r#"<form method="post"><label>Senha atual <input type="password" name="current" autocomplete="current-password" maxlength="1024" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="15" maxlength="1024" required></label><button type="submit">Salvar senha</button></form>{}"#,
+                r#"{}<form method="post"><label>Senha atual <input type="password" name="current" autocomplete="current-password" maxlength="1024" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="15" maxlength="1024" required></label><button type="submit">Salvar senha</button></form>{}"#,
+                if who.must_change_password {
+                    "<p>Troque a senha temporária para acessar a plataforma.</p>"
+                } else {
+                    ""
+                },
                 help_link("senha")
             ),
             &headers,
@@ -133,7 +157,7 @@ pub async fn sessions(
     body.push_str(&help_link("sessao"));
     Ok(page(
         "Sessões ativas",
-        &protect_forms(body, &headers, &who)?,
+        &protect_forms(&service, body, &headers, &who)?,
     ))
 }
 
@@ -180,6 +204,7 @@ pub(super) async fn users_page(
     Ok(page(
         "Administração de usuários",
         &protect_forms(
+            service,
             user_body(users, companies, grants, sessions, retry),
             headers,
             who,
@@ -202,7 +227,7 @@ fn user_body(
     });
     let login_value = escape(draft.and_then(|entry| entry.login.as_deref()).unwrap_or(""));
     let mut body = format!(
-        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Usuário <input name="login" value="{login_value}" required maxlength="128"></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2>"#,
+        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Nome de usuário <input name="login" value="{login_value}" required minlength="3" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{{2,127}}"></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2>"#,
     );
     for (id, login, disabled, enrolled, roles) in users {
         let current = draft.filter(|entry| entry.user == Some(id));

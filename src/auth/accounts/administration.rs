@@ -1,4 +1,4 @@
-use super::{challenge, invalidate_challenges, normalized, pages, revoke};
+use super::{challenge, invalidate_challenges, new_username, normalized, pages, revoke};
 use crate::auth::{audit_change, Error, Principal, Result, Service};
 use axum::{
     extract::{Extension, State},
@@ -78,7 +78,7 @@ async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<
         let login = input
             .login
             .as_deref()
-            .and_then(normalized)
+            .and_then(new_username)
             .ok_or(Error::Input)?;
         let user = Uuid::new_v4();
         let inserted = sqlx::query(
@@ -215,32 +215,64 @@ async fn ensure_admin(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     recoverable.then_some(()).ok_or(Error::Conflict)
 }
 
+async fn insert_initial_admin(
+    tx: &mut Transaction<'_, Postgres>,
+    login: &str,
+    password_hash: Option<&str>,
+) -> Result<Uuid> {
+    let existing: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM auth.global_roles g JOIN auth.role_permissions p
+            ON p.role=g.role WHERE p.permission='users.manage')",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if existing {
+        return Err(Error::Conflict);
+    }
+    let id = Uuid::new_v4();
+    let result = sqlx::query(
+        "INSERT INTO auth.users(id,login,password_phc,must_change_password)
+         VALUES($1,$2,$3,$3::text IS NOT NULL) ON CONFLICT(login) DO NOTHING",
+    )
+    .bind(id)
+    .bind(login)
+    .bind(password_hash)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    sqlx::query("INSERT INTO auth.global_roles(user_id,role) VALUES($1,'administrator')")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(id)
+}
+
+pub async fn bootstrap_admin(pool: &PgPool, password_hash: String) -> Result<()> {
+    let mut tx = crate::auth::transaction::begin(pool).await?;
+    admin_guard(&mut tx).await?;
+    let id = insert_initial_admin(&mut tx, "admin", Some(&password_hash)).await?;
+    sqlx::query(
+        "INSERT INTO audit.events(actor_kind,action,resource,target,outcome,request_id,scope_kind)
+         VALUES('console','bootstrap_admin','user',$1,'success',$2,'platform')",
+    )
+    .bind(id.to_string())
+    .bind(Uuid::new_v4())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn provision(pool: PgPool, mode: &str, login: &str) -> Result<String> {
-    let login = normalized(login).ok_or(Error::Input)?;
     let mut tx = crate::auth::transaction::begin(&pool).await?;
     admin_guard(&mut tx).await?;
     let user = if mode == "--provision-admin" {
-        let existing: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM auth.global_roles g JOIN auth.role_permissions p
-           ON p.role=g.role WHERE p.permission='users.manage')",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if existing {
-            return Err(Error::Conflict);
-        }
-        let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO auth.users(id,login) VALUES($1,$2)")
-            .bind(id)
-            .bind(&login)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO auth.global_roles(user_id,role) VALUES($1,'administrator')")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        id
+        let login = new_username(login).ok_or(Error::Input)?;
+        insert_initial_admin(&mut tx, &login, None).await?
     } else {
+        let login = normalized(login).ok_or(Error::Input)?;
         let id: Uuid = sqlx::query_scalar(
             "SELECT u.id FROM auth.users u WHERE login=$1 AND EXISTS (
           SELECT FROM auth.global_roles g JOIN auth.role_permissions p ON p.role=g.role

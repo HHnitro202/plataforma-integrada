@@ -331,26 +331,3 @@ small.rubric-note { display: block; }
   .rubric-tabs .workspace-tab { font-size: .76rem; padding-inline: .32rem; }
   .rubric-rubrics-actions .primary { order: -1; }
 }
-
-.auth-page {
-    max-width: 60rem;
-    margin: 2rem auto;
-    padding: 0 1rem;
-}
-
-.auth-page form {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: end;
-    gap: .75rem;
-    margin-block: 1rem;
-}
-
-.auth-page details {
-    padding: .75rem;
-    border-bottom: 1px solid currentColor;
-}
-
-.auth-page output {
-    overflow-wrap: anywhere;
-}

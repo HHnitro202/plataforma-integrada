@@ -1,4 +1,4 @@
-use super::{accounts, audit_denial, session, Error, Service};
+use super::{accounts, audit_denial, session, Error, Service, Transport};
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
@@ -20,31 +20,70 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
     let id = Uuid::new_v4();
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
-    if path == "/health/ready"
-        && [
-            "x-platform-proxy-proof",
-            "x-forwarded-for",
-            "x-forwarded-proto",
-            "forwarded",
-        ]
-        .iter()
-        .any(|key| request.headers().contains_key(*key))
-    {
-        return Error::Denied.into_response();
-    }
-    if matches!(method, Method::GET | Method::HEAD)
-        && (matches!(path.as_str(), "/health/live" | "/health/ready")
-            || path.starts_with("/pkg/") && !path.contains("..") && !path.contains('%'))
-    {
+    let proxy = matches!(service.transport, Transport::Proxy { .. });
+    let peer_is_local = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback());
+    let probe = matches!(method, Method::GET | Method::HEAD)
+        && matches!(path.as_str(), "/health/live" | "/health/ready");
+    let forwarded = [
+        "x-platform-proxy-proof",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "forwarded",
+    ]
+    .iter()
+    .any(|key| request.headers().contains_key(*key));
+
+    // Installed service probes talk to the loopback backend directly.
+    if proxy && probe && peer_is_local && !forwarded {
         return next.run(request).await;
     }
     let Some(source) = validated_transport(&service, &request) else {
-        return Error::Origin.into_response();
+        return secure(Error::Origin.into_response(), id);
     };
+    if path == "/health/ready" && (proxy || !peer_is_local || forwarded) {
+        return secure(Error::Denied.into_response(), id);
+    }
+    if probe
+        || matches!(method, Method::GET | Method::HEAD)
+            && path.starts_with("/pkg/")
+            && !path.contains("..")
+            && !path.contains('%')
+    {
+        return next.run(request).await;
+    }
     let who = match session::authenticate(&service, request.headers(), id).await {
         Ok(who) => who,
         Err(error) => return error.into_response(),
     };
+    if who.as_ref().is_some_and(|who| who.must_change_password)
+        && !matches!(path.as_str(), "/conta/senha" | "/conta/sessoes" | "/sair")
+    {
+        let response = if matches!(method, Method::GET | Method::HEAD) && !path.starts_with("/api/")
+        {
+            Redirect::to("/conta/senha").into_response()
+        } else {
+            Error::Denied.into_response()
+        };
+        return secure(response, id);
+    }
+    // Authenticate the browser before contacting the loopback watcher.
+    if path == "/live_reload" {
+        let response = if !service.development_reload {
+            StatusCode::NOT_FOUND.into_response()
+        } else if method != Method::GET
+            || single(request.headers(), header::ORIGIN.as_str()) != Some(service.origin.as_str())
+        {
+            Error::Origin.into_response()
+        } else if who.is_none() {
+            Error::Session.into_response()
+        } else {
+            next.run(request).await
+        };
+        return secure(response, id);
+    }
     let entry = matches!(path.as_str(), "/entrar" | "/ativar-conta");
     if who.is_none() && !entry && !(method == Method::GET && path == "/ajuda") {
         if matches!(method, Method::GET | Method::HEAD) && !path.starts_with("/api/") {
@@ -135,19 +174,129 @@ fn validated_transport(service: &Service, request: &Request) -> Option<IpAddr> {
         .0
         .ip();
     let headers = request.headers();
-    if !peer.is_loopback() || single(headers, "host")? != service.authority {
-        return None;
-    }
-    let expected_peer = service.proxy?;
-    let expected_secret = service.proxy_secret.as_deref()?;
-    let secret = single(headers, "x-platform-proxy-proof")?;
-    if expected_peer != peer
-        || !bool::from(secret.as_bytes().ct_eq(expected_secret.as_bytes()))
-        || single(headers, "x-forwarded-proto")? != "https"
-        || headers.contains_key("forwarded")
-        || headers.contains_key("x-forwarded-host")
+    let target = request.uri().authority().map(|value| value.as_str());
+    let host = single(headers, "host");
+    if target.or(host) != Some(service.authority.as_str())
+        || headers.contains_key("host") && host != Some(service.authority.as_str())
     {
         return None;
     }
-    single(headers, "x-forwarded-for")?.parse().ok()
+    let source = match &service.transport {
+        Transport::Direct(_) => peer.to_canonical(),
+        Transport::Proxy {
+            peer: expected_peer,
+            secret: expected_secret,
+        } => {
+            let secret = single(headers, "x-platform-proxy-proof")?;
+            if *expected_peer != peer
+                || !bool::from(secret.as_bytes().ct_eq(expected_secret.as_bytes()))
+                || single(headers, "x-forwarded-proto")? != "https"
+                || headers.contains_key("forwarded")
+                || headers.contains_key("x-forwarded-host")
+            {
+                return None;
+            }
+            single(headers, "x-forwarded-for")?
+                .parse::<IpAddr>()
+                .ok()?
+                .to_canonical()
+        }
+    };
+    service.client_allowed(source).then_some(source)
+}
+
+/// The watcher sends reload notifications only. Its loopback connection
+/// receives a fresh WebSocket handshake with no browser credentials.
+pub fn reload_route<S: Clone + Send + Sync + 'static>(watcher_addr: SocketAddr) -> axum::Router<S> {
+    axum::Router::new().route(
+        "/live_reload",
+        axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+            use axum::extract::ws::Message;
+            use futures_util::StreamExt;
+            use tokio_tungstenite::tungstenite::Message as WatchMessage;
+
+            let url = format!("ws://{watcher_addr}/live_reload");
+            let Ok(Ok((mut watcher, _))) = tokio::time::timeout(
+                std::time::Duration::from_secs(2), tokio_tungstenite::connect_async(url),
+            ).await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            upgrade.max_message_size(16 * 1024).max_frame_size(16 * 1024).on_upgrade(move |mut browser| async move {
+                loop {
+                    tokio::select! {
+                        incoming = browser.recv() => match incoming {
+                            None | Some(Err(_) | Ok(Message::Close(_))) => break,
+                            _ => {}
+                        },
+                        update = watcher.next() => match update {
+                            Some(Ok(WatchMessage::Text(text))) => {
+                                if browser.send(Message::Text(text.as_str().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(WatchMessage::Ping(_) | WatchMessage::Pong(_))) => {}
+                            _ => break,
+                        },
+                    }
+                }
+            })
+        }),
+    )
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use axum::{body::Body, http::Request as HttpRequest};
+
+    const AUTHORITY: &str = "192.0.2.10:8443";
+
+    fn request(peer: &str) -> Request {
+        let mut request = HttpRequest::builder()
+            .header(header::HOST, AUTHORITY)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        request
+    }
+
+    #[tokio::test]
+    async fn native_transport_uses_only_the_socket_and_checks_authority() {
+        let service = Service::with_transport(
+            sqlx::PgPool::connect_lazy("postgresql://unused@localhost/unused").unwrap(),
+            format!("https://{AUTHORITY}"),
+            Transport::Direct(super::super::TransportMode::Https),
+            Some(super::super::network::parse_clients("127.0.0.1 192.0.2.64/26").unwrap()),
+            false,
+            3600,
+            43200,
+        )
+        .unwrap();
+        let mut denied = request("192.0.2.63:1234");
+        denied.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.65"),
+        );
+        assert_eq!(validated_transport(&service, &denied), None);
+        assert_eq!(
+            validated_transport(&service, &request("192.0.2.65:1234")),
+            Some("192.0.2.65".parse().unwrap())
+        );
+        assert_eq!(
+            validated_transport(&service, &request("127.0.0.1:1234")),
+            Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
+
+        let mut http2 = request("192.0.2.65:1234");
+        http2.headers_mut().remove(header::HOST);
+        *http2.uri_mut() = format!("https://{AUTHORITY}/entrar").parse().unwrap();
+        assert!(validated_transport(&service, &http2).is_some());
+        http2.headers_mut().insert(
+            header::HOST,
+            axum::http::HeaderValue::from_static("other.example"),
+        );
+        assert_eq!(validated_transport(&service, &http2), None);
+    }
 }
