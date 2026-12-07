@@ -67,7 +67,7 @@ fn PlatformLayout() -> impl IntoView {
     let worker_area = move || pathname.with(|path| path.starts_with("/departamento-pessoal/"));
     view! {
         <div class="layout">
-            <aside>
+            <aside class="main-sidebar">
                 <div class="brand"><span class="brand-mark" aria-hidden="true">"PI"</span><div>"Plataforma"<small>"Integrada"</small></div></div>
                 <nav class="primary-nav" aria-label="Navegação principal">
                     <A href="/" exact=true attr:class="nav payroll-link">"Visão geral"</A>
@@ -84,7 +84,7 @@ fn PlatformLayout() -> impl IntoView {
             </aside>
             <main>
                 <header class="platform-bar">
-                    <span>{move || if pathname.with(|path| path == "/esocial/rubricas") {
+                    <span class="platform-context">{move || if pathname.with(|path| path == "/esocial/rubricas") {
                         "Departamento Pessoal / eSocial / Configurações"
                     } else if esocial_area() {
                         "Departamento Pessoal / eSocial"
@@ -98,7 +98,10 @@ fn PlatformLayout() -> impl IntoView {
                         })
                     }}</span>
                     <span class="tag">"Ambiente de desenvolvimento"</span>
-                    <nav aria-label="Conta"><a href="/conta/sessoes" rel="external">"Minha conta"</a>" · "<a href="/ajuda" rel="external">"Ajuda"</a></nav>
+                    <nav class="platform-account" aria-label="Conta">
+                        <a href="/conta/sessoes" rel="external">"Minha conta"</a>
+                        <a href="/ajuda" rel="external">"Ajuda"</a>
+                    </nav>
                 </header>
                 <Show when=esocial_area>
                     <nav class="workspace-nav workspace-nav-esocial" aria-label="Área do eSocial">

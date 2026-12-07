@@ -143,9 +143,21 @@ fn secure(mut response: Response, id: Uuid) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // A no-referrer document sends Origin: null on native form POSTs.
+    // Preserve the origin for forms while withholding referrers across origins.
+    let contains_html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html"));
+    let referrer_policy = if contains_html {
+        "same-origin"
+    } else {
+        "no-referrer"
+    };
     response.headers_mut().insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static(referrer_policy),
     );
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,

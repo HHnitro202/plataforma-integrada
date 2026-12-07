@@ -93,7 +93,7 @@ pub(crate) fn PendingPage() -> AnyView {
             {move || error.get().map(|message|view!{<p role="alert" class="notice">{message}</p>})}
             {move || queue.get().map(|page|view!{
                 {page.items.is_empty().then_some("Nenhuma pendência encontrada nesta página.")}
-                <div class="payroll-table-wrap"><table class="payroll-table">
+                <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Pendências de vínculo"><table class="payroll-table">
                     <thead><tr><th scope="col">"Empresa / trabalhador"</th><th scope="col">"Competência / data"</th>
                         <th scope="col">"Origem"</th><th scope="col">"Situação"</th><th scope="col">"Ações"</th></tr></thead>
                     <tbody>{page.items.into_iter().map(|item|view!{<PendingRow item screen/>}).collect_view()}</tbody>

@@ -16,6 +16,7 @@ a { color: #285d92; }
   border: 1px solid #dce5ee;
   border-radius: 10px;
   background: #fff;
+  overflow-wrap: anywhere;
 }
 
 .auth-page nav { margin-bottom: 1.4rem; color: #586d83; }
@@ -29,9 +30,10 @@ a { color: #285d92; }
   margin-block: 1rem;
 }
 
-.auth-page label { display: grid; gap: .3rem; max-width: 100%; }
+.auth-page label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; min-inline-size: 0; max-inline-size: 100%; }
 .auth-page :is(input, select, button) {
   min-width: 0;
+  max-inline-size: 100%;
   padding: .55rem .7rem;
   border: 1px solid #adbfd1;
   border-radius: 6px;
@@ -41,7 +43,11 @@ a { color: #285d92; }
 .auth-page :focus-visible { outline: 3px solid #79b5f5; outline-offset: 2px; }
 .auth-page [role="alert"] { color: #9b2121; }
 .auth-page details { padding: .75rem 0; border-bottom: 1px solid #dce5ee; }
-.auth-page output { overflow-wrap: anywhere; }
+.auth-table-wrap { max-inline-size: 100%; overflow-x: auto; }
+.auth-table-wrap table { inline-size: 100%; min-inline-size: 27rem; border-collapse: collapse; }
+.auth-table-wrap :is(th, td) { padding: .5rem .65rem; text-align: start; border-block-end: 1px solid #dce5ee; }
+.auth-table-wrap thead { background: #f4f7fb; }
+.auth-table-wrap form { margin: 0; }
 
 .auth-page:has(form[action="/entrar"], form[action="/ativar-conta"]) { max-width: 28rem; }
 .auth-page :is(form[action="/entrar"], form[action="/ativar-conta"]) {

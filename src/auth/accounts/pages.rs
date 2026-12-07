@@ -143,7 +143,7 @@ pub async fn sessions(
         AND idle_until>clock_timestamp() AND absolute_until>clock_timestamp() ORDER BY seen_at DESC LIMIT 100")
         .bind(who.user_id).fetch_all(&service.pool).await?;
     let mut body = String::from(
-        r#"<table><thead><tr><th>Entrada</th><th>Última atividade</th><th>Ação</th></tr></thead><tbody>"#,
+        r#"<div class="auth-table-wrap" tabindex="0" role="region" aria-label="Sessões ativas"><table><thead><tr><th>Entrada</th><th>Última atividade</th><th>Ação</th></tr></thead><tbody>"#,
     );
     for (session, created, seen) in list {
         let current = if session == who.session_id {
@@ -153,7 +153,7 @@ pub async fn sessions(
         };
         write!(body,r#"<tr><td>{created}{current}</td><td>{seen}</td><td><form method="post"><button name="session" value="{session}">Encerrar sessão</button></form></td></tr>"#).expect("String");
     }
-    body.push_str(r#"</tbody></table><form method="post"><button name="session" value="all">Encerrar todas as minhas sessões</button></form><form method="post" action="/sair"><button>Sair</button></form>"#);
+    body.push_str(r#"</tbody></table></div><form method="post"><button name="session" value="all">Encerrar todas as minhas sessões</button></form><form method="post" action="/sair"><button>Sair</button></form>"#);
     body.push_str(&help_link("sessao"));
     Ok(page(
         "Sessões ativas",
@@ -227,7 +227,7 @@ fn user_body(
     });
     let login_value = escape(draft.and_then(|entry| entry.login.as_deref()).unwrap_or(""));
     let mut body = format!(
-        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Nome de usuário <input name="login" value="{login_value}" required minlength="3" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{{2,127}}"></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2>"#,
+        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Nome de usuário <input name="login" value="{login_value}" required minlength="3" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{{2,127}}"></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2><p>Administradores têm acesso a todas as empresas. Use as permissões por empresa para operadores e leitores.</p>"#,
     );
     for (id, login, disabled, enrolled, roles) in users {
         let current = draft.filter(|entry| entry.user == Some(id));
@@ -309,7 +309,9 @@ pub async fn audit(
     .bind(scope)
     .fetch_all(&service.pool)
     .await?;
-    let mut body=String::from("<table><thead><tr><th>Horário</th><th>Ação</th><th>Resultado</th><th>Solicitação</th></tr></thead><tbody>");
+    let mut body = String::from(
+        r#"<div class="auth-table-wrap" tabindex="0" role="region" aria-label="Eventos de auditoria"><table><thead><tr><th>Horário</th><th>Ação</th><th>Resultado</th><th>Solicitação</th></tr></thead><tbody>"#,
+    );
     for (time, action, outcome, request) in rows {
         write!(
             body,
@@ -321,7 +323,7 @@ pub async fn audit(
         )
         .expect("String");
     }
-    body.push_str("</tbody></table>");
+    body.push_str("</tbody></table></div>");
     Ok(page("Auditoria", &body))
 }
 

@@ -100,7 +100,7 @@ cd /home/dev/projects/platform-bootstrap-identity-remediation
 cargo run --locked --bin platform-web --no-default-features --features ssr -- --provision-admin meu.usuario
 ```
 
-Open **Ativar conta** (`/ativar-conta`), use the single-use enrollment code and set a strong passphrase. Sign in at `/entrar`. In **Administração de usuários → Empresas autorizadas**, assign **Operador** or **Leitor** for each company your account should access. The platform administrator role does not grant company payroll access.
+Open **Ativar conta** (`/ativar-conta`), use the single-use enrollment code and set a strong passphrase. Sign in at `/entrar`. The Administrator role covers all companies after migration 0015. In **Administração de usuários → Empresas autorizadas**, assign **Operador** or **Leitor** to grant other users access to specific companies.
 
 For authorized account recovery, run:
 

@@ -208,7 +208,7 @@ fn ProfileTable(s: Screen) -> impl IntoView {
                     });
                 }>"Aplicar seleção"</button>
         </div>
-        <div class="payroll-table-wrap"><table class="payroll-table rubric-table rubric-profile-table" aria-label="Inclusões do perfil">
+        <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Inclusões do perfil"><table class="payroll-table rubric-table rubric-profile-table">
             <thead><tr><th scope="col">"Selecionar"</th><th scope="col">"Código"</th><th scope="col">"Descrição"</th>
                 <th scope="col">"Incluir valor"</th><th scope="col">"Contar horas"</th><th scope="col">"Situação"</th></tr></thead>
             <tbody>{move ||rows.with(|rows|rows.iter().skip(page.get()*25).take(25).cloned().map(|row|{

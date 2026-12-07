@@ -47,7 +47,7 @@ pub(super) fn CompaniesTab(s: Screen) -> impl IntoView {
                     on:change=move |e|show_history.set(event_target_checked(&e))/>" Mostrar vínculos fora da vigência"</label>
             </Show>
             <Show when=move ||s.links.with(|data|data.assignments.iter().any(|item|show_history.get() || in_effect(item,&current_month())))>
-                <div class="payroll-table-wrap"><table class="payroll-table rubric-table" aria-label="Empresas do catálogo">
+                <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Empresas do catálogo"><table class="payroll-table rubric-table">
                     <thead><tr><th scope="col">"Empresa"</th><th scope="col">"Perfil de cálculo"</th><th scope="col">"Situação"</th><th scope="col">"Ação"</th></tr></thead>
                     <tbody>{move ||s.links.with(|links|{
                         let month=current_month();
@@ -163,7 +163,7 @@ fn LinkCompanies(s: Screen) -> impl IntoView {
             </Show>
             <Show when=move ||!plan.with(Vec::is_empty)>
                 <h4>"Confira a vigência antes de confirmar"</h4>
-                <div class="payroll-table-wrap"><table class="payroll-table rubric-table" aria-label="Revisão dos vínculos">
+                <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Revisão dos vínculos"><table class="payroll-table rubric-table">
                     <thead><tr><th>"Empresa"</th><th>"Perfil"</th><th>"Vigência"</th><th>"Situação"</th></tr></thead>
                     <tbody>{move ||plan.get().into_iter().map(|row|view!{<tr>
                         <th>{s.company_name(row.assignment.company_id)}</th>

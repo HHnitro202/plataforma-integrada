@@ -816,7 +816,7 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
 
 #[component]
 fn Rules(screen: Screen, columns: Vec<Rubric>) -> impl IntoView {
-    view! {<div class="payroll-table-wrap"><table class="payroll-table">
+    view! {<div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Regras da consulta"><table class="payroll-table">
         <thead><tr><th scope="col">"Rubrica"</th><th scope="col">"Incluir valor"</th><th scope="col">"Contar horas"</th>
             <th scope="col">"Classificação"</th></tr></thead>
         <tbody>{columns.into_iter().map(|rubric| {
@@ -867,8 +867,10 @@ fn WorkerButton(screen: Screen, worker: Worker) -> impl IntoView {
 
 #[component]
 fn MonthlyTable(report: std::sync::Arc<Report>, screen: Screen) -> impl IntoView {
-    view! {<div class="payroll-table-wrap"><table class="payroll-table">
-        <caption>"Valores considerados por competência"</caption>
+    view! {
+        <h3 id="consulta-valores-mensais" class="consultation-monthly-heading">"Valores considerados por competência"</h3>
+        <div class="payroll-table-wrap" tabindex="0" role="region" aria-labelledby="consulta-valores-mensais">
+        <table class="payroll-table consultation-worker-table consultation-monthly-table" aria-labelledby="consulta-valores-mensais">
         <thead><tr><th scope="col">"Trabalhador"</th><th scope="col">"CPF"</th><th scope="col">"Matrículas"</th>
             {report.periods.iter().map(|period|view!{<th scope="col">{period.clone()}</th>}).collect_view()}
             <th scope="col">"Valor total"</th><th scope="col">"Horas totais"</th><th scope="col">"Divisor mensal"</th><th scope="col">"Média mensal do valor"</th><th scope="col">"Média mensal de horas"</th><th scope="col">"Cobertura"</th>
@@ -878,13 +880,13 @@ fn MonthlyTable(report: std::sync::Arc<Report>, screen: Screen) -> impl IntoView
             <td>{formatted_cpf(&worker.key)}</td><td>{worker.matriculas.join(", ")}</td>
             {worker.months.iter().map(|month|view!{<td title=month_coverage(month)>{amount(month.figures.as_ref())}
                 {month.pending.then_some(" · pendente")}</td>}).collect_view()}
-            <td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td>{average_cells(worker.average.as_ref(), report.monthly_divisor)}<td>{coverage(worker)}</td>
+            <td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td>{average_cells(worker.average.as_ref(), report.monthly_divisor)}<td class="payroll-text">{coverage(worker)}</td>
         </tr>}).collect_view()}</tbody>
-        <tfoot><tr><th scope="row" colspan="3">"Total da consulta"</th>
+        <tfoot><tr><th scope="row">"Total da consulta"</th><td colspan="2"></td>
             {report.monthly_totals.iter().map(|month|view!{<td>{amount(month.figures.as_ref())}<br/>{hours(month.figures.as_ref())} " h"</td>}).collect_view()}
             <td>{amount(report.totals.as_ref())}</td><td>{hours(report.totals.as_ref())}</td>{average_cells(report.average.as_ref(), report.monthly_divisor)}<td></td>
         </tr></tfoot>
-    </table><p class="payroll-help">"Abra os detalhes do trabalhador para conferir o motivo de uma competência sem remuneração."</p></div>}
+    </table></div><p class="payroll-help">"Abra os detalhes do trabalhador para conferir o motivo de uma competência sem remuneração."</p>}
 }
 
 fn average_value(average: Option<&MonthlyAverage>, monetary: bool) -> String {
@@ -924,7 +926,7 @@ fn rubric_figures(summary: Option<&Figures>, line: Option<&Figures>) -> String {
 
 #[component]
 fn RubricTable(report: std::sync::Arc<Report>, screen: Screen) -> impl IntoView {
-    view! {<div class="payroll-table-wrap"><table class="payroll-table">
+    view! {<div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Valor e horas considerados por rubrica"><table class="payroll-table consultation-worker-table">
         <caption>"Valor e horas considerados por rubrica"</caption>
         <thead><tr><th scope="col">"Trabalhador"</th><th scope="col">"CPF"</th>
             {report.columns.iter().map(|rubric|view!{<th scope="col">{rubric_label(&rubric.key,&rubric.description)}</th>}).collect_view()}
@@ -935,7 +937,7 @@ fn RubricTable(report: std::sync::Arc<Report>, screen: Screen) -> impl IntoView 
             {(0..report.columns.len()).map(|i|view!{<td>{rubric_figures(worker.totals.as_ref(),worker.rubrics.get(&i))}{rubric_average(worker.rubric_averages.get(&i))}</td>}).collect_view()}
             <td>{amount(worker.totals.as_ref())}</td><td>{hours(worker.totals.as_ref())}</td>
         </tr>}).collect_view()}</tbody>
-        <tfoot><tr><th scope="row" colspan="2">"Total da consulta"</th>
+        <tfoot><tr><th scope="row">"Total da consulta"</th><td></td>
             {(0..report.columns.len()).map(|i|view!{<td>{rubric_figures(report.totals.as_ref(),report.rubric_totals.get(&i))}{rubric_average(report.rubric_averages.get(&i))}</td>}).collect_view()}
             <td>{amount(report.totals.as_ref())}</td><td>{hours(report.totals.as_ref())}</td>
         </tr></tfoot>
@@ -951,15 +953,15 @@ fn percent_cells(percentage: Option<&Percentage>) -> impl IntoView {
 
 #[component]
 fn PercentageTable(report: std::sync::Arc<Report>, screen: Screen) -> impl IntoView {
-    view! {<div class="payroll-table-wrap"><table class="payroll-table">
+    view! {<div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Percentual sobre o valor considerado"><table class="payroll-table consultation-worker-table">
         <caption>"Percentual sobre o valor considerado"</caption>
         <thead><tr><th scope="col">"Trabalhador"</th><th scope="col">"CPF"</th><th scope="col">"Base"</th><th scope="col">"Adicional"</th><th scope="col">"Valor final"</th></tr></thead>
         <tbody>{report.workers.iter().map(|worker|view!{<tr>
             <th scope="row"><WorkerButton screen worker=worker.clone()/></th><td>{formatted_cpf(&worker.key)}</td>
             {percent_cells(worker.percentage.as_ref())}
         </tr>}).collect_view()}</tbody>
-        <tfoot><tr><th scope="row" colspan="2">"Total da consulta"</th>{percent_cells(report.percentage.as_ref())}</tr></tfoot>
-    </table>{report.percentage.is_none().then_some("Informe um percentual nos filtros para calcular o adicional.")}</div>}
+        <tfoot><tr><th scope="row">"Total da consulta"</th><td></td>{percent_cells(report.percentage.as_ref())}</tr></tfoot>
+    </table></div>{report.percentage.is_none().then(|| view! {<p class="payroll-help">"Informe um percentual nos filtros para calcular o adicional."</p>})}}
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -1000,7 +1002,7 @@ fn WorkerDetail(
         <ul>{worker.employments.iter().map(|job|view!{<li>{format!("{} · Admissão: {} · Desligamento: {} · Situação atual: {}",
             job.matricula.as_deref().unwrap_or("Sem matrícula"),job.admission.as_deref().unwrap_or("—"),
             job.termination.as_deref().unwrap_or("—"),job.status.label())}</li>}).collect_view()}</ul>
-        <div class="payroll-table-wrap"><table class="payroll-table">
+        <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Rubricas do perfil por competência"><table class="payroll-table">
             <caption>"Rubricas do perfil por competência"</caption>
             <thead><tr><th scope="col">"Competência"</th><th scope="col">"Código / tabela"</th><th scope="col">"Descrição"</th>
                 <th scope="col">"Incluir valor"</th><th scope="col">"Contar horas"</th><th scope="col">"Disponibilidade"</th>
@@ -1013,7 +1015,7 @@ fn WorkerDetail(
                         else { availability };
                     view!{<tr><td>{month.period.clone()}</td>
                         <td>{line.rubric.table.as_ref().map_or_else(||line.rubric.code.clone(),|table|format!("{} / {table}",line.rubric.code))}</td>
-                        <td>{line.description.clone()}</td>
+                        <td class="payroll-text">{line.description.clone()}</td>
                         <td>{yes_no(line.include_value)}</td><td>{yes_no(line.count_hours)}</td><td>{status}</td>
                         <td>{amount(line.figures.as_ref())}</td><td>{hours(line.figures.as_ref())}</td></tr>}
                 }).collect_view();
@@ -1049,7 +1051,7 @@ fn OriginalItems(items: Vec<OriginalItem>) -> impl IntoView {
                 if items.is_empty() {
                     return view!{<p>"Nenhum item de remuneração efetiva neste período."</p>}.into_any();
                 }
-                view!{<div class="payroll-table-wrap"><table class="payroll-table">
+                view!{<div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Itens originais de remuneração"><table class="payroll-table">
                     <thead><tr><th scope="col">"Competência"</th><th scope="col">"Matrícula"</th><th scope="col">"Código"</th>
                         <th scope="col">"Tabela"</th><th scope="col">"Quantidade original"</th><th scope="col">"Valor original"</th>
                         <th scope="col">"Fator"</th><th scope="col">"Natureza no recibo"</th></tr></thead>

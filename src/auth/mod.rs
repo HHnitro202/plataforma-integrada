@@ -160,18 +160,39 @@ impl Principal {
         permission: &str,
     ) -> Result<Vec<i64>> {
         Ok(sqlx::query_scalar(
-            "SELECT DISTINCT cr.company_id FROM auth.company_roles cr
+            "WITH actor AS (
+                SELECT s.user_id FROM auth.sessions s JOIN auth.users u ON u.id=s.user_id
+                WHERE s.id=$3 AND s.user_id=$1 AND s.revoked_at IS NULL AND u.disabled_at IS NULL
+                  AND NOT u.must_change_password AND s.credential_version=u.credential_version
+                  AND s.idle_until>clock_timestamp() AND s.absolute_until>clock_timestamp()
+             ), requested AS (
+                SELECT code FROM auth.permissions WHERE code=$2 AND NOT global_only
+             )
+             SELECT c.id FROM core.companies c
+             WHERE EXISTS (
+                 SELECT FROM actor a JOIN auth.global_roles gr ON gr.user_id=a.user_id
+                 JOIN auth.role_permissions rp ON rp.role=gr.role
+                 JOIN requested r ON r.code=rp.permission
+                 JOIN auth.role_permissions access ON access.role=gr.role
+                     AND access.permission='companies.access'
+             )
+             UNION
+             SELECT cr.company_id FROM actor a
+             JOIN auth.company_roles cr ON cr.user_id=a.user_id
              JOIN auth.role_permissions rp ON rp.role=cr.role
-             JOIN auth.permissions p ON p.code=rp.permission AND NOT p.global_only
-             WHERE cr.user_id=$1 AND rp.permission=$2
-             AND EXISTS (SELECT FROM auth.sessions s JOIN auth.users u ON u.id=s.user_id
-               WHERE s.id=$3 AND s.user_id=$1 AND s.revoked_at IS NULL AND u.disabled_at IS NULL
-                 AND s.credential_version=u.credential_version AND s.idle_until>clock_timestamp()
-                 AND s.absolute_until>clock_timestamp())
-             AND EXISTS (SELECT FROM auth.company_roles a JOIN auth.role_permissions ap ON ap.role=a.role
-               JOIN auth.permissions access ON access.code=ap.permission AND NOT access.global_only
-               WHERE a.user_id=cr.user_id AND a.company_id=cr.company_id AND ap.permission='companies.access')",
-        ).bind(self.user_id).bind(permission).bind(self.session_id).fetch_all(db).await?)
+             JOIN requested r ON r.code=rp.permission
+             WHERE EXISTS (
+                 SELECT FROM auth.company_roles ar
+                 JOIN auth.role_permissions access ON access.role=ar.role
+                 WHERE ar.user_id=a.user_id AND ar.company_id=cr.company_id
+                   AND access.permission='companies.access'
+             )",
+        )
+        .bind(self.user_id)
+        .bind(permission)
+        .bind(self.session_id)
+        .fetch_all(db)
+        .await?)
     }
 
     pub async fn company(&self, db: &PgPool, permission: &str, id: i64) -> Result<()> {
@@ -287,7 +308,7 @@ impl IntoResponse for Error {
             Self::Session => (StatusCode::UNAUTHORIZED, "Sua sessão terminou. Entre novamente para continuar."),
             Self::Authentication => (StatusCode::UNAUTHORIZED, "Não foi possível entrar. Confira os dados ou solicite acesso novamente."),
             Self::Denied => (StatusCode::FORBIDDEN, "Você não tem permissão para esta operação."),
-            Self::Origin => (StatusCode::FORBIDDEN, "A solicitação não pôde ser validada. Abra a plataforma pelo endereço seguro."),
+            Self::Origin => (StatusCode::FORBIDDEN, "A solicitação não pôde ser validada. Abra a plataforma pelo endereço configurado e recarregue a página."),
             Self::Busy => (StatusCode::TOO_MANY_REQUESTS, "Muitas tentativas. Aguarde antes de tentar novamente."),
             Self::Password => (StatusCode::BAD_REQUEST, "Use uma senha de 15 a 1024 caracteres, com até 1024 bytes."),
             Self::Input => (StatusCode::BAD_REQUEST, "Confira os dados informados."),

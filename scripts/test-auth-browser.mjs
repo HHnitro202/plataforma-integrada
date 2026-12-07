@@ -132,7 +132,21 @@ try {
   assert.equal(wrong.status, 401);
   assert.match(unknown.text, /Não foi possível entrar/);
   assert.match(wrong.text, /Não foi possível entrar/);
-  assert.equal((await login(first, 'alpha.admin', password)).url, '/');
+  await first.visit('/entrar');
+  await first.evalPage(`(() => {
+    const form = document.querySelector('form[action="/entrar"]');
+    form.elements.login.value = 'alpha.admin';
+    form.elements.password.value = ${JSON.stringify(password)};
+    form.requestSubmit();
+  })()`);
+  let signedIn = false;
+  for (let attempt = 0; attempt < 75 && !signedIn; attempt++) {
+    try {
+      signedIn = await first.evalPage('location.pathname === "/" && document.readyState === "complete"');
+    } catch {}
+    if (!signedIn) await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  assert.equal(signedIn, true, 'Native login form should preserve the same-origin POST');
   const original = (await first.cookies()).find(c => c.name === cookies.session);
   assert.equal(original.secure, secure);
   assert.equal(original.httpOnly, true);
@@ -166,6 +180,13 @@ try {
       console.log('Authenticated hot reload passed at ' + origin);
     } finally { await unlink(fixture).catch(() => {}); }
   }
+
+  assert.deepEqual(JSON.parse((await first.get('/api/esocial/consulta/empresas')).text)
+    .map(company => company.id).sort(), [1, 2]);
+  assert.equal((await first.call('/api/esocial/consulta/exportar/xlsx',
+    { company_id: 1, first: '2026-01', last: '2026-01', reference_profile: true })).status, 200);
+  assert.equal((await first.call('/api/esocial/import-jobs/batches',
+    {files: [{name:'fictional.xml', bytes:32}]})).status, 403);
 
   const invitation = secretFrom(await act({ action: 'create', login: 'beta.office', company: 2 }));
   assert.equal(db("SELECT scope_kind||':'||cardinality(company_scope)||':'||(company_id IS NULL) FROM audit.events WHERE action='create' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'platform:0:true');
@@ -351,7 +372,7 @@ try {
   assert.match((await first.get('/administracao/auditoria')).text, /fixture_multicompany/);
   assert.doesNotMatch((await first.get('/administracao/auditoria')).text, /fixture_unclassified/);
   assert.equal((await act({action:'remove_company', user:alpha, role:'operator', company:2})).status, 200);
-  assert.doesNotMatch((await first.get('/administracao/auditoria')).text, /fixture_multicompany/);
+  assert.match((await first.get('/administracao/auditoria')).text, /fixture_multicompany/);
   assert.equal((await act({action:'grant_company', user:alpha, role:'operator', company:2})).status, 200);
 
   const demotions = await Promise.all([
@@ -492,11 +513,11 @@ try {
     assert.equal((await second.call(companyPath, {
       id: 2, legal_name: 'Independent actor committed while another waited',
     })).status, 200);
-    await grant.run("DELETE FROM auth.company_roles WHERE user_id=(SELECT id FROM auth.users WHERE login=" + actor + ") AND company_id=1 AND role='operator'; COMMIT;");
+    await grant.run("DELETE FROM auth.global_roles WHERE user_id=(SELECT id FROM auth.users WHERE login=" + actor + ") AND role='administrator'; DELETE FROM auth.company_roles WHERE user_id=(SELECT id FROM auth.users WHERE login=" + actor + ") AND company_id=1 AND role='operator'; COMMIT;");
     assert.equal((await pending).status, 403);
     assert.equal(db('SELECT legal_name FROM core.companies WHERE id=1'), originalName);
     assert.equal(Number(db("SELECT count(*) FROM audit.events WHERE action='save_company' AND company_id=1")), auditBefore);
-    db("INSERT INTO auth.company_roles SELECT id,1,'operator' FROM auth.users WHERE login=" + actor);
+    db("INSERT INTO auth.global_roles SELECT id,'administrator' FROM auth.users WHERE login=" + actor + "; INSERT INTO auth.company_roles SELECT id,1,'operator' FROM auth.users WHERE login=" + actor);
   } finally { grant.close(); }
 
   // Force the write to own its authorization lock, then wait behind the business lock.

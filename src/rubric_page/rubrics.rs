@@ -139,7 +139,7 @@ fn CatalogTable(s: Screen) -> impl IntoView {
                 </select>
             </label>
         </div>
-        <div class="payroll-table-wrap">
+        <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Rubricas cadastradas">
             <table class="payroll-table rubric-table" aria-label="Rubricas cadastradas">
                 <thead><tr>
                     {[Sort::Code, Sort::Description, Sort::Nature, Sort::Kind, Sort::Validity, Sort::Source, Sort::Status].into_iter().map(|key| view! {
@@ -358,7 +358,7 @@ fn ReviewPanel(s: Screen, draft: Preview) -> impl IntoView {
     let issues = draft.rows.iter().any(|row| !row.issues.is_empty());
     view! {
         <h4>"Revisão do arquivo"</h4>
-        <div class="payroll-table-wrap"><table class="payroll-table rubric-table">
+        <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Revisão das rubricas importadas"><table class="payroll-table rubric-table">
             <thead><tr><th>"Linha"</th><th>"Rubrica"</th><th>"Vigência"</th><th>"Inclusões"</th><th>"Situação"</th><th>"Ação"</th></tr></thead>
             <tbody>{draft.rows.into_iter().map(|row|{
                 let editor=Definition{id:None,revision:None,..row.definition.clone()};
@@ -410,7 +410,7 @@ fn Observed(s: Screen) -> impl IntoView {
             </form>
             <Show when=move ||searched.get() && s.observed.with(Vec::is_empty)><p>"Nenhuma observação encontrada."</p></Show>
             <Show when=move ||!s.observed.with(Vec::is_empty)>
-                <div class="payroll-table-wrap"><table class="payroll-table rubric-table">
+                <div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Rubricas observadas"><table class="payroll-table rubric-table">
                     <thead><tr><th>"Código / tabela"</th><th>"Descrição"</th><th>"Natureza"</th><th>"Tipo"</th><th>"Origem"</th><th>"Ação"</th></tr></thead>
                     <tbody>{move ||s.observed.get().into_iter().map(|item|{
                         let can_suggest = item.source!="S-1010 exclusão";

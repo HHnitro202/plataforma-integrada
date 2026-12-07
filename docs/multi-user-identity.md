@@ -13,11 +13,11 @@ The web server supports native HTTPS, explicit plaintext HTTP for isolated devel
 | Permission | Grant |
 | --- | --- |
 | `users.manage`, `companies.create`, `people.identity`, `rubrics.manage`, `audit.read`, `editing.revoke` | Global Administrator template. Editing revocation is reserved for the collaboration milestone. |
-| `companies.access`, `registry.read`, `payroll.read`, `imports.history` | Operator and Viewer templates, separately assigned per company. |
-| `registry.write`, `payroll.export`, `imports.submit`, `imports.replay`, `relationships.resolve` | Operator template per company. |
-| `legacy.maintenance` | Separate global Maintenance grant. Existing operations that cannot discover their scope before enqueue are available only under the existing loopback perimeter to an Administrator with this grant and explicit import rights for every registered company. |
+| `companies.access`, `registry.read`, `payroll.read`, `imports.history` | Administrators can read across all companies. Operator and Viewer assignments cover specific companies. |
+| `registry.write`, `payroll.export`, `imports.submit`, `imports.replay`, `relationships.resolve` | Administrators can perform these operations across all companies. Operator assignments cover specific companies. |
+| `legacy.maintenance` | Separate global Maintenance grant. Existing operations that cannot discover their scope before enqueue are available only under the existing loopback perimeter to an Administrator with this grant and effective import rights for every registered company. The database owner still approves each retained source before publication. |
 
-An administrator needs explicit company grants for business data. A worker relationship can be edited under the assigned company. Changing the shared person requires the global identity permission. Posted IDs identify candidate resources. PostgreSQL relationships and employer registrations determine access.
+Migration 0015 gives the global Administrator role access to business data across existing and future companies. A worker relationship can be edited under the assigned company. Changing the shared person requires the global identity permission. Posted IDs identify candidate resources. PostgreSQL relationships and employer registrations determine access.
 
 ## HTTP and service coverage
 
@@ -28,7 +28,7 @@ All protected routes enter through the trusted HTTPS ingress, use revocable sess
 | `/entrar`, `/ativar-conta` | Anonymous entry forms protected by Origin, pre-login cookie and form token. Rate-limited secret verification. |
 | `/sair`, `/conta/senha`, `/conta/sessoes` | Authenticated session. Password verification or own-account scope as applicable. |
 | `/administracao`, `/administracao/usuarios` | Global user administration, with a recently issued session for mutations. Company assignments explicitly target an internal company ID. |
-| `/administracao/auditoria` | Global audit permission. Company events require a company assignment. |
+| `/administracao/auditoria` | Global audit permission. Administrators can read company-scoped events across their effective company scope. |
 | `/ajuda` | Static first-login and account guides with fictional examples. |
 | `/`, `/api/platform-status` | Session. Dashboard queries restrict companies to grants and job counts to owned batches with scoped completed results. |
 | `/empresas`, `/departamento-pessoal/trabalhadores`, `/api/registry/{companies,workers}/search` | Company registry read. SQL constrains companies before applying search and limits. |
