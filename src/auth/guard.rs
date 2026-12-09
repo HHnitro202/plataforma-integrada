@@ -54,7 +54,11 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
     {
         return next.run(request).await;
     }
-    let who = match session::authenticate(&service, request.headers(), id).await {
+    let entry = accounts::Entry {
+        request: id,
+        source,
+    };
+    let who = match session::authenticate(&service, request.headers(), entry).await {
         Ok(who) => who,
         Err(error) => return error.into_response(),
     };
@@ -84,8 +88,8 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
         };
         return secure(response, id);
     }
-    let entry = matches!(path.as_str(), "/entrar" | "/ativar-conta");
-    if who.is_none() && !entry && !(method == Method::GET && path == "/ajuda") {
+    let entry_page = matches!(path.as_str(), "/entrar" | "/ativar-conta");
+    if who.is_none() && !entry_page && !(method == Method::GET && path == "/ajuda") {
         if matches!(method, Method::GET | Method::HEAD) && !path.starts_with("/api/") {
             return secure(Redirect::to("/entrar").into_response(), id);
         }
@@ -94,7 +98,11 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
     let account_form = method == Method::POST
         && matches!(
             path.as_str(),
-            "/sair" | "/conta/senha" | "/conta/sessoes" | "/administracao/usuarios"
+            "/sair"
+                | "/conta/senha"
+                | "/conta/sessoes"
+                | "/administracao/usuarios"
+                | "/administracao/sessoes"
         );
     let dashboard_read = method == Method::POST && path == "/api/platform-status";
     if !matches!(method, Method::GET | Method::HEAD) {
@@ -102,21 +110,29 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
         let fetch_site = single(request.headers(), "sec-fetch-site");
         if origin != Some(service.origin.as_str())
             || fetch_site.is_some_and(|value| value != "same-origin")
-            || (!entry
+            || (!entry_page
                 && !account_form
                 && !dashboard_read
                 && !who
                     .as_ref()
                     .is_some_and(|who| session::csrf(request.headers(), who)))
         {
-            audit_denial(&service.pool, who.as_ref(), id, "csrf", "denied").await;
+            audit_denial(&service.pool, who.as_ref(), entry, "csrf", "denied", None).await;
             return secure(Error::Origin.into_response(), id);
         }
     }
     if let Some(who) = &who {
         if let Err(error) = super::policy::authorize(&service.pool, who, &method, &path).await {
             if matches!(error, Error::Denied) {
-                audit_denial(&service.pool, Some(who), id, "permission", "denied").await;
+                audit_denial(
+                    &service.pool,
+                    Some(who),
+                    entry,
+                    "permission",
+                    "denied",
+                    None,
+                )
+                .await;
             }
             if matches!(error, Error::Denied) && method == Method::GET && !path.starts_with("/api/")
             {
@@ -126,14 +142,19 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
         }
         request.extensions_mut().insert(who.clone());
     }
-    request.extensions_mut().insert(accounts::Entry {
-        request: id,
-        source,
-    });
+    request.extensions_mut().insert(entry);
     request.extensions_mut().insert(VerifiedOrigin);
     let response = next.run(request).await;
     if response.status() == StatusCode::FORBIDDEN && who.is_some() {
-        audit_denial(&service.pool, who.as_ref(), id, "resource", "denied").await;
+        audit_denial(
+            &service.pool,
+            who.as_ref(),
+            entry,
+            "resource",
+            "denied",
+            None,
+        )
+        .await;
     }
     secure(response, id)
 }

@@ -44,7 +44,6 @@ pub fn App() -> impl IntoView {
             <Routes fallback=|| "Página não encontrada.">
                 <ParentRoute path=StaticSegment("") view=PlatformLayout>
                     <Route path=StaticSegment("") view=Dashboard/>
-                    <Route path=path!("/administracao") view=Administration/>
                     <Route path=path!("/esocial/importar") view=crate::ingest_page::ImportJobsPage/>
                     <Route path=path!("/esocial/previa") view=crate::esocial::ImportPage/>
                     <Route path=path!("/esocial/importacoes") view=crate::ingest_page::ImportHistoryPage/>
@@ -150,7 +149,7 @@ fn Dashboard() -> impl IntoView {
                         Err(_) => view! { <p class="payroll-error" role="status">"Não foi possível consultar o banco de dados."</p> }.into_any(),
                     })}
                 </Suspense>
-                <p class="dashboard-administration"><A href="/administracao">"Administração"</A></p>
+                <p class="dashboard-administration"><a href="/administracao" rel="external">"Administração"</a></p>
             </section>
             <section class="dashboard-module" aria-labelledby="dashboard-department">
                 <h2 id="dashboard-department">"Departamento Pessoal"</h2>
@@ -159,18 +158,6 @@ fn Dashboard() -> impl IntoView {
                     <A href="/departamento-pessoal/trabalhadores">"Consultar trabalhadores e vínculos"</A>
                 </div>
             </section>
-        </section>
-    }
-}
-
-#[component]
-fn Administration() -> impl IntoView {
-    view! {
-        <section class="content">
-            <h1>"Administração"</h1>
-            <p class="lead">"O banco PostgreSQL é administrado pelo pgAdmin em ambiente independente."</p>
-            <p class="notice">"Acesso restrito ao ambiente de desenvolvimento."</p>
-            <A href="/">"Voltar à visão geral"</A>
         </section>
     }
 }

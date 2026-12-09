@@ -351,19 +351,22 @@ pub async fn audit_change(
 async fn audit_denial(
     db: &PgPool,
     who: Option<&Principal>,
-    request: Uuid,
+    entry: accounts::Entry,
     action: &str,
     outcome: &str,
+    subject: Option<Uuid>,
 ) {
     let _ = sqlx::query(
-        "INSERT INTO audit.events(actor_id,actor_kind,action,resource,outcome,request_id,scope_kind)
-                        VALUES($1,$2,$3,'access',$4,$5,'platform')",
+        "INSERT INTO audit.events(actor_id,actor_kind,action,resource,outcome,request_id,scope_kind,source_ip,subject_id)
+                        VALUES($1,$2,$3,'access',$4,$5,'platform',$6::inet,$7)",
     )
     .bind(who.map(|p| p.user_id))
     .bind(if who.is_some() { "user" } else { "anonymous" })
     .bind(action)
     .bind(outcome)
-    .bind(request)
+    .bind(entry.request)
+    .bind(entry.source.to_string())
+    .bind(subject)
     .execute(db)
     .await;
 }

@@ -110,6 +110,12 @@ cargo run --locked --bin platform-web --no-default-features --features ssr -- --
 
 The command revokes existing sessions and produces a new single-use code. Keep enrollment and recovery codes out of shell transcripts and service logs.
 
+## Administration panel
+
+Apply migration 0016 as the database owner before launching this build. Open **Visão geral → Administração** with an administrator account. The panel shows active and idle sessions, recent login activity and security events. **Usuários e permissões** creates username-based accounts and can assign an initial company role or the platform administrator role before issuing the existing one-time activation code.
+
+**Sessões** shows the last verified client IP, time since sign-in and time since last activity. A session is listed as idle after five minutes of inactivity. Revoking another session still requires a recent administrator sign-in. **Auditoria** filters security events, including rejected credentials, invalid activation codes, denied requests and rate-limit events. Older rows can have no recorded IP. IPs come from the verified request transport, and audits store an account reference only when the account is known. Passwords and tokens stay out of event details. Rate-limit entries are grouped per client address and action per minute.
+
 ## Optional import processor
 
 The web app can run with only `DATABASE_URL`. Login, registry access, payroll consultation, downloads and account administration remain available. The import screen reports that background processing is unavailable when no worker is running.

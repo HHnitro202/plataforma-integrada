@@ -54,3 +54,23 @@ a { color: #285d92; }
   display: grid;
   align-items: stretch;
 }
+
+.auth-page:has(.admin-nav) { max-inline-size: 75rem; }
+.auth-page .admin-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem 1rem;
+  margin-block: .7rem 1rem;
+  border-block-end: 1px solid #dce5ee;
+}
+.admin-nav a { padding: .45rem 0; text-decoration: none; }
+.admin-nav a[aria-current="page"] { color: #17283d; border-block-end: 2px solid #285d92; font-weight: 650; }
+.admin-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: .65rem;
+}
+.admin-metrics > div { padding: .7rem; background: #f4f7fb; border: 1px solid #dce5ee; border-radius: 6px; }
+.admin-metrics dt { font-size: .88rem; }
+.admin-metrics dd { margin: .35rem 0 0; font-weight: 650; font-size: 1.35rem; }
+.admin-pagination { display: flex; flex-wrap: wrap; gap: .6rem 1rem; margin-block: .75rem 0; }

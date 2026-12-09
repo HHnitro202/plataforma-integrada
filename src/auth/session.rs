@@ -91,7 +91,7 @@ pub fn require_form_csrf(value: &str, who: &Principal) -> Result<()> {
 pub async fn authenticate(
     service: &Service,
     headers: &HeaderMap,
-    request: Uuid,
+    entry: super::accounts::Entry,
 ) -> Result<Option<Principal>> {
     let Some(token) = cookie(service, headers, Cookie::Session) else {
         return Ok(None);
@@ -104,16 +104,16 @@ pub async fn authenticate(
            AND s.absolute_until>clock_timestamp()",
     )
     .bind(session_digest(service, &token))
-    .bind(request)
+    .bind(entry.request)
     .fetch_optional(&service.pool)
     .await?;
     if let Some(principal) = &found {
-        sqlx::query("UPDATE auth.sessions SET seen_at=clock_timestamp(),
+        sqlx::query("UPDATE auth.sessions SET seen_at=clock_timestamp(),last_ip=$3::inet,
              idle_until=greatest(idle_until,least(absolute_until,clock_timestamp()+make_interval(secs=>$2)))
              WHERE id=(SELECT id FROM auth.sessions WHERE id=$1 AND revoked_at IS NULL
                AND idle_until>clock_timestamp() AND absolute_until>clock_timestamp()
-               AND seen_at<clock_timestamp()-interval '30 seconds' FOR UPDATE SKIP LOCKED)")
-            .bind(principal.session_id).bind(service.idle).execute(&service.pool).await?;
+               AND (seen_at<clock_timestamp()-interval '30 seconds' OR last_ip IS DISTINCT FROM $3::inet) FOR UPDATE SKIP LOCKED)")
+            .bind(principal.session_id).bind(service.idle).bind(entry.source.to_string()).execute(&service.pool).await?;
     }
     Ok(found)
 }
@@ -123,15 +123,16 @@ pub async fn issue(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
     version: i64,
+    source: std::net::IpAddr,
     headers: &mut HeaderMap,
 ) -> Result<Uuid> {
     let session = Uuid::new_v4();
     let token = crypto::token()?;
     let csrf = crypto::token()?;
-    sqlx::query("INSERT INTO auth.sessions(id,user_id,digest,csrf_digest,credential_version,idle_until,absolute_until)
-         VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6),clock_timestamp()+make_interval(secs=>$7))")
+    sqlx::query("INSERT INTO auth.sessions(id,user_id,digest,csrf_digest,credential_version,idle_until,absolute_until,last_ip)
+         VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6),clock_timestamp()+make_interval(secs=>$7),$8::inet)")
         .bind(session).bind(user).bind(session_digest(service, &token)).bind(crypto::digest(&csrf))
-        .bind(version).bind(service.idle).bind(service.absolute).execute(&mut **tx).await?;
+        .bind(version).bind(service.idle).bind(service.absolute).bind(source.to_string()).execute(&mut **tx).await?;
     set_cookie(service, headers, Cookie::Session, &token, service.absolute)?;
     set_cookie(service, headers, Cookie::Csrf, &csrf, service.absolute)?;
     Ok(session)

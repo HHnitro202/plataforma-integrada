@@ -19,6 +19,8 @@ pub(super) struct AdminEdit {
     pub(super) company: Option<i64>,
     pub(super) role: Option<String>,
     session: Option<String>,
+    pub(super) initial_role: Option<String>,
+    pub(super) initial_company: Option<String>,
 }
 
 pub(super) async fn admin(
@@ -42,6 +44,91 @@ pub(super) async fn admin(
         }
         other => other,
     }
+}
+
+pub(super) async fn terminate_session(
+    State(service): State<Service>,
+    Extension(who): Extension<Principal>,
+    Form(input): Form<AdminEdit>,
+) -> Result<Response> {
+    crate::auth::session::require_form_csrf(&input.csrf, &who)?;
+    if input.action != "revoke" {
+        return Err(Error::Input);
+    }
+    let session = session_target(&input)?.ok_or(Error::Input)?;
+    apply(&service, &who, &input).await?;
+    let location = if session == who.session_id {
+        "/entrar"
+    } else {
+        "/administracao/sessoes"
+    };
+    Ok(Redirect::to(location).into_response())
+}
+
+fn session_target(input: &AdminEdit) -> Result<Option<Uuid>> {
+    input
+        .session
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| Error::Input)
+}
+
+async fn assign_initial_role(
+    tx: &mut Transaction<'_, Postgres>,
+    who: &Principal,
+    user: Uuid,
+    input: &AdminEdit,
+) -> Result<()> {
+    let company = input
+        .initial_company
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let role = input.initial_role.as_deref().unwrap_or("");
+    let (action, company) = match role {
+        "" if company.is_none() => return Ok(()),
+        "administrator" if company.is_none() => {
+            sqlx::query("INSERT INTO auth.global_roles(user_id,role) VALUES($1,'administrator')")
+                .bind(user)
+                .execute(&mut **tx)
+                .await?;
+            ("grant_global", None)
+        }
+        "operator" | "viewer" => {
+            let company = company
+                .and_then(|value| value.parse::<i64>().ok())
+                .ok_or(Error::Input)?;
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM core.companies WHERE id=$1)",
+            )
+            .bind(company)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !exists {
+                return Err(Error::Input);
+            }
+            sqlx::query("INSERT INTO auth.company_roles(user_id,company_id,role) VALUES($1,$2,$3)")
+                .bind(user)
+                .bind(company)
+                .bind(role)
+                .execute(&mut **tx)
+                .await?;
+            ("grant_company", Some(company))
+        }
+        _ => return Err(Error::Input),
+    };
+    audit_change(
+        tx,
+        who,
+        action,
+        "user",
+        Some(user.to_string()),
+        company,
+        None,
+    )
+    .await?;
+    Ok(())
 }
 
 async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<Response> {
@@ -91,6 +178,7 @@ async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<
         if inserted.rows_affected() == 0 {
             return Err(Error::Conflict);
         }
+        assign_initial_role(&mut tx, who, user, input).await?;
         (user, Some(challenge(&mut tx, user, "enroll").await?))
     } else {
         let user = input.user.ok_or(Error::Input)?;
@@ -106,12 +194,17 @@ async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<
         (user, update_user(&mut tx, user, input).await?)
     };
     ensure_admin(&mut tx).await?;
+    let session = if input.action == "revoke" {
+        session_target(input)?
+    } else {
+        None
+    };
     audit_change(
         &mut tx,
         who,
         &input.action,
-        "user",
-        Some(user.to_string()),
+        if session.is_some() { "session" } else { "user" },
+        Some(session.unwrap_or(user).to_string()),
         company,
         None,
     )
@@ -147,13 +240,19 @@ async fn update_user(
             ));
         }
         "revoke" => {
-            let session = input
-                .session
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|_| Error::Input)?;
+            let session = session_target(input)?;
+            if let Some(id) = session {
+                let owned = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM auth.sessions WHERE id=$1 AND user_id=$2)",
+                )
+                .bind(id)
+                .bind(user)
+                .fetch_one(&mut **tx)
+                .await?;
+                if !owned {
+                    return Err(Error::Denied);
+                }
+            }
             revoke(tx, user, session).await?;
         }
         "grant_global" | "remove_global" => {

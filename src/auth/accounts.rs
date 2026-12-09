@@ -10,6 +10,7 @@ use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+mod admin_panel;
 mod administration;
 mod pages;
 pub use administration::{bootstrap_admin, provision};
@@ -26,7 +27,12 @@ pub fn routes<S: Clone + Send + Sync + 'static>(service: Service) -> Router<S> {
             "/administracao/usuarios",
             get(pages::users).post(administration::admin),
         )
-        .route("/administracao/auditoria", get(pages::audit))
+        .route("/administracao", get(admin_panel::overview))
+        .route(
+            "/administracao/sessoes",
+            get(admin_panel::sessions).post(administration::terminate_session),
+        )
+        .route("/administracao/auditoria", get(admin_panel::audit))
         .route("/ajuda", get(pages::help))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(service)
@@ -58,6 +64,50 @@ async fn limit(pool: &PgPool, action: &str, account: &str, source: std::net::IpA
             .fetch_one(&mut *tx)
             .await?;
     limit_in_window(tx, action, account, source, now).await
+}
+
+async fn check_limit(
+    pool: &PgPool,
+    action: &'static str,
+    account: &str,
+    who: Option<&Principal>,
+    entry: Entry,
+) -> Result<()> {
+    let result = limit(pool, action, account, entry.source).await;
+    if matches!(result, Err(Error::Busy)) {
+        let action_code = format!("{action}_rate_limited");
+        let marker = crypto::digest(&format!("audit:{action_code}:{}", entry.source));
+        // Save a rate-limit event at most once per source and action each minute.
+        let _ = sqlx::query(
+            "WITH first_limit AS (
+                INSERT INTO auth.rate_limits(bucket,window_start,attempts)
+                VALUES($1,floor(extract(epoch FROM clock_timestamp())/60)::bigint,1)
+                ON CONFLICT DO NOTHING RETURNING 1
+             )
+             INSERT INTO audit.events(actor_id,actor_kind,action,resource,outcome,request_id,scope_kind,source_ip,subject_id)
+             SELECT $2,$3,$4,'access','denied',$5,'platform',$6::inet,
+                    CASE WHEN $4='login_rate_limited' THEN (SELECT id FROM auth.users WHERE login=$7) ELSE NULL END
+             FROM first_limit",
+        )
+        .bind(marker).bind(who.map(|actor| actor.user_id))
+        .bind(if who.is_some() { "user" } else { "anonymous" })
+        .bind(action_code).bind(entry.request).bind(entry.source.to_string()).bind(account)
+        .execute(pool).await;
+    }
+    result
+}
+
+async fn check_entry(
+    service: &Service,
+    headers: &HeaderMap,
+    csrf: &str,
+    entry: Entry,
+) -> Result<()> {
+    let result = pages::check_entry(service, headers, csrf);
+    if result.is_err() {
+        audit_denial(&service.pool, None, entry, "csrf", "denied", None).await;
+    }
+    result
 }
 
 async fn limit_in_window(
@@ -118,9 +168,9 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<Login>,
 ) -> Result<Response> {
-    pages::check_entry(&service, &headers, &form.csrf)?;
+    check_entry(&service, &headers, &form.csrf, entry).await?;
     let login = normalized(&form.login).unwrap_or_default();
-    limit(&service.pool, "login", &login, entry.source).await?;
+    check_limit(&service.pool, "login", &login, None, entry).await?;
     let account: Option<(Uuid, i64, Option<String>)> = sqlx::query_as(
         "SELECT id,credential_version,password_phc FROM auth.users WHERE login=$1 AND disabled_at IS NULL"
     ).bind(&login).fetch_optional(&service.pool).await?;
@@ -132,8 +182,9 @@ async fn login(
         .unwrap_or_else(|| DUMMY.into());
     let verified =
         crypto::verify(service.slots.clone(), form.password.clone(), phc.clone()).await?;
+    let subject = account.as_ref().map(|account| account.0);
     let Some((user, version, Some(_))) = account.filter(|_| verified) else {
-        audit_denial(&service.pool, None, entry.request, "login", "failure").await;
+        audit_denial(&service.pool, None, entry, "login", "failure", subject).await;
         return Ok(pages::login_failed(&form.csrf));
     };
     let upgrade = if crypto::needs_rehash(&phc) {
@@ -174,17 +225,19 @@ async fn login(
         sqlx::query("UPDATE auth.sessions SET revoked_at=clock_timestamp() WHERE id=$1 AND revoked_at IS NULL")
             .bind(who.session_id).execute(&mut *tx).await?;
     }
-    let session_id =
-        session::issue(&service, &mut tx, user, version, response.headers_mut()).await?;
-    let who = Principal {
-        user_id: user,
-        session_id,
-        login,
-        must_change_password,
-        csrf_digest: Vec::new(),
-        request_id: entry.request,
-    };
-    audit_change(&mut tx, &who, "login", "session", None, None, None).await?;
+    session::issue(
+        &service,
+        &mut tx,
+        user,
+        version,
+        entry.source,
+        response.headers_mut(),
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit.events(actor_id,actor_kind,action,resource,outcome,request_id,scope_kind,source_ip)
+         VALUES($1,'user','login','session','success',$2,'platform',$3::inet)",
+    ).bind(user).bind(entry.request).bind(entry.source.to_string()).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(response)
 }
@@ -249,11 +302,12 @@ async fn change_password(
     Form(form): Form<PasswordChange>,
 ) -> Result<Response> {
     session::require_form_csrf(&form.csrf, &who)?;
-    limit(
+    check_limit(
         &service.pool,
         "password",
         &who.user_id.to_string(),
-        entry.source,
+        Some(&who),
+        entry,
     )
     .await?;
     let (version, phc): (i64, String) = sqlx::query_as("SELECT credential_version,password_phc FROM auth.users WHERE id=$1 AND disabled_at IS NULL")
@@ -262,9 +316,10 @@ async fn change_password(
         audit_denial(
             &service.pool,
             Some(&who),
-            who.request_id,
+            entry,
             "change_password",
             "failure",
+            None,
         )
         .await;
         return Err(Error::Authentication);
@@ -290,6 +345,7 @@ async fn change_password(
         &mut tx,
         who.user_id,
         version,
+        entry.source,
         response.headers_mut(),
     )
     .await?;
@@ -320,8 +376,16 @@ async fn activate(
     headers: HeaderMap,
     Form(form): Form<Activation>,
 ) -> Result<Response> {
-    pages::check_entry(&service, &headers, &form.csrf)?;
-    limit(&service.pool, "activation", "", entry.source).await?;
+    check_entry(&service, &headers, &form.csrf, entry).await?;
+    check_limit(&service.pool, "activation", "", None, entry).await?;
+    let result = activate_account(&service, entry, form).await;
+    if matches!(result, Err(Error::Authentication)) {
+        audit_denial(&service.pool, None, entry, "activation", "failure", None).await;
+    }
+    result
+}
+
+async fn activate_account(service: &Service, entry: Entry, form: Activation) -> Result<Response> {
     if !crypto::canonical_token(&form.token) {
         return Err(Error::Authentication);
     }

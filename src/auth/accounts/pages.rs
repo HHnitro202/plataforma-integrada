@@ -8,7 +8,7 @@ use std::fmt::Write;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -25,7 +25,7 @@ pub fn help_link(topic: &str) -> String {
 
 const AUTH_STYLES: &str = include_str!("../../../style/auth.css");
 
-fn page(title: &str, body: &str) -> Html<String> {
+pub(super) fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
         r#"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} | Plataforma Integrada</title><style>{AUTH_STYLES}</style></head><body><main class="auth-page"><nav aria-label="Conta"><a href="/">Visão geral</a> · <a href="/conta/senha">Alterar senha</a> · <a href="/conta/sessoes">Sessões ativas</a> · <a href="/ajuda">Ajuda</a></nav><h1>{title}</h1>{body}</main></body></html>"#
     ))
@@ -91,7 +91,7 @@ pub fn check_entry(service: &Service, headers: &HeaderMap, token: &str) -> Resul
     }
 }
 
-fn protect_forms(
+pub(super) fn protect_forms(
     service: &Service,
     body: String,
     headers: &HeaderMap,
@@ -194,18 +194,12 @@ pub(super) async fn users_page(
     )
     .fetch_all(&service.pool)
     .await?;
-    let sessions: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT user_id,id,to_char(seen_at,'YYYY-MM-DD HH24:MI TZ')
-       FROM auth.sessions WHERE revoked_at IS NULL AND idle_until>clock_timestamp()
-       AND absolute_until>clock_timestamp() ORDER BY seen_at DESC LIMIT 1000",
-    )
-    .fetch_all(&service.pool)
-    .await?;
-    Ok(page(
+    Ok(super::admin_panel::render(
+        super::admin_panel::Section::Users,
         "Administração de usuários",
         &protect_forms(
             service,
-            user_body(users, companies, grants, sessions, retry),
+            user_body(users, companies, grants, retry),
             headers,
             who,
         )?,
@@ -216,7 +210,6 @@ fn user_body(
     users: Vec<UserRow>,
     companies: Vec<(i64, String)>,
     grants: Vec<(Uuid, i64, String, String)>,
-    sessions: Vec<(Uuid, Uuid, String)>,
     retry: Option<(&super::administration::AdminEdit, &str)>,
 ) -> String {
     let (draft, alert) = retry.map_or((None, String::new()), |(input, message)| {
@@ -226,9 +219,43 @@ fn user_body(
         )
     });
     let login_value = escape(draft.and_then(|entry| entry.login.as_deref()).unwrap_or(""));
+    let selected_role = draft
+        .and_then(|entry| entry.initial_role.as_deref())
+        .unwrap_or("");
+    let selected_company = draft
+        .and_then(|entry| entry.initial_company.as_deref())
+        .and_then(|id| id.parse::<i64>().ok());
     let mut body = format!(
-        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Nome de usuário <input name="login" value="{login_value}" required minlength="3" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{{2,127}}"></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2><p>Administradores têm acesso a todas as empresas. Use as permissões por empresa para operadores e leitores.</p>"#,
+        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Nome de usuário <input name="login" value="{login_value}" required minlength="3" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{{2,127}}"></label><label>Perfil inicial <select name="initial_role">"#,
     );
+    for (role, label) in [
+        ("", "Sem permissão inicial"),
+        ("operator", "Operador"),
+        ("viewer", "Leitor"),
+        ("administrator", "Administrador"),
+    ] {
+        let selected = if role == selected_role {
+            " selected"
+        } else {
+            ""
+        };
+        write!(body, r#"<option value="{role}"{selected}>{label}</option>"#).expect("String");
+    }
+    body.push_str(r#"</select></label><label>Empresa para Operador ou Leitor <select name="initial_company"><option value="">Selecione</option>"#);
+    for (id, name) in &companies {
+        let selected = if Some(*id) == selected_company {
+            " selected"
+        } else {
+            ""
+        };
+        write!(
+            body,
+            r#"<option value="{id}"{selected}>{}</option>"#,
+            escape(name)
+        )
+        .expect("String");
+    }
+    body.push_str(r#"</select></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2><p>Administradores têm acesso a todas as empresas. Use as permissões por empresa para operadores e leitores.</p>"#);
     for (id, login, disabled, enrolled, roles) in users {
         let current = draft.filter(|entry| entry.user == Some(id));
         let open = if current.is_some() { " open" } else { "" };
@@ -284,47 +311,11 @@ fn user_body(
             };
             write!(body, "<li>{} · {role}</li>", escape(name)).expect("String");
         }
-        write!(body,r#"</ul><form method="post"><input type="hidden" name="user" value="{id}"><label>Empresa <select name="company" required>{options}</select></label><label>Perfil <select name="role"><option value="operator"{operator}>Operador</option><option value="viewer"{viewer}>Leitor</option></select></label><button name="action" value="grant_company">Conceder</button><button name="action" value="remove_company">Remover</button></form><h3>Sessões ativas</h3>"#).expect("String");
-        for (_, session, seen) in sessions.iter().filter(|row| row.0 == id) {
-            write!(body, r#"<form method="post"><input type="hidden" name="user" value="{id}"><input type="hidden" name="session" value="{session}"><span>Última atividade {}</span><button name="action" value="revoke">Encerrar sessão</button></form>"#,escape(seen)).expect("String");
-        }
+        write!(body,r#"</ul><form method="post"><input type="hidden" name="user" value="{id}"><label>Empresa <select name="company" required>{options}</select></label><label>Perfil <select name="role"><option value="operator"{operator}>Operador</option><option value="viewer"{viewer}>Leitor</option></select></label><button name="action" value="grant_company">Conceder</button><button name="action" value="remove_company">Remover</button></form>"#).expect("String");
         body.push_str("</details>");
     }
     body.push_str(&help_link("usuarios"));
     body
-}
-
-pub async fn audit(
-    State(service): State<Service>,
-    Extension(who): Extension<Principal>,
-) -> Result<Html<String>> {
-    who.global(&service.pool, "audit.read").await?;
-    let scope = who.scope(&service.pool, "companies.access").await?;
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT to_char(occurred_at,'YYYY-MM-DD HH24:MI:SS TZ'),
-       action,outcome,request_id::text FROM audit.events
-       WHERE scope_kind='platform' OR (scope_kind='companies' AND company_scope <@ $1::bigint[])
-       ORDER BY id DESC LIMIT 100",
-    )
-    .bind(scope)
-    .fetch_all(&service.pool)
-    .await?;
-    let mut body = String::from(
-        r#"<div class="auth-table-wrap" tabindex="0" role="region" aria-label="Eventos de auditoria"><table><thead><tr><th>Horário</th><th>Ação</th><th>Resultado</th><th>Solicitação</th></tr></thead><tbody>"#,
-    );
-    for (time, action, outcome, request) in rows {
-        write!(
-            body,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape(&time),
-            escape(&action),
-            escape(&outcome),
-            escape(&request)
-        )
-        .expect("String");
-    }
-    body.push_str("</tbody></table></div>");
-    Ok(page("Auditoria", &body))
 }
 
 pub async fn help() -> Html<String> {

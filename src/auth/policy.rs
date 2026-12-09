@@ -7,7 +7,7 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
     let needs = match path {
         "/" | "/entrar" | "/sair" | "/ativar-conta" | "/conta/senha" | "/conta/sessoes"
         | "/ajuda" => return Ok(()),
-        "/administracao" | "/administracao/usuarios" => {
+        "/administracao" | "/administracao/usuarios" | "/administracao/sessoes" => {
             return who.global(db, "users.manage").await
         }
         "/administracao/auditoria" => return who.global(db, "audit.read").await,

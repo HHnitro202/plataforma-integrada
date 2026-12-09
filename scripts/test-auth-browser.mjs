@@ -14,7 +14,7 @@ const cookies = secure ?
   {session:'platform-dev-session', csrf:'platform-dev-csrf', entry:'platform-dev-entry'};
 const database = process.env.IDENTITY_TEST_DATABASE || 'identity_test';
 const pgPort = process.env.IDENTITY_TEST_PG_PORT || '55489';
-assert.match(database, /^identity_(?:test|http|https|proxy)$/);
+assert.match(database, /^identity_(?:test|http|https|proxy|admin_panel_test)$/);
 assert.match(pgPort, /^\d{1,5}$/);
 const debuggerUrl = process.env.IDENTITY_TEST_CDP;
 const bootstrap = process.env.IDENTITY_TEST_ENROLLMENT;
@@ -188,14 +188,26 @@ try {
   assert.equal((await first.call('/api/esocial/import-jobs/batches',
     {files: [{name:'fictional.xml', bytes:32}]})).status, 403);
 
-  const invitation = secretFrom(await act({ action: 'create', login: 'beta.office', company: 2 }));
+  const overview = await first.get('/administracao');
+  assert.equal(overview.status, 200);
+  assert.match(overview.text, /Sessões ociosas/);
+  assert.match(overview.text, /Entradas nos últimos 7 dias/);
+  const security = await first.get('/administracao/auditoria?security=true&days=1');
+  assert.equal(security.status, 200);
+  assert.match(security.text, /Credenciais recusadas/);
+  assert.equal(db("SELECT count(*) FROM audit.events e JOIN auth.users u ON u.id=e.subject_id WHERE e.action='login' AND e.outcome='failure' AND u.login='alpha.admin' AND e.source_ip IS NOT NULL"), '1');
+
+  assert.equal((await act({ action: 'create', login: 'incomplete.office', initial_role: 'viewer' })).status, 400);
+  assert.equal(db("SELECT count(*) FROM auth.users WHERE login='incomplete.office'"), '0');
+  const invitation = secretFrom(await act({ action: 'create', login: 'beta.office', initial_role: 'viewer', initial_company: 2 }));
   assert.equal(db("SELECT scope_kind||':'||cardinality(company_scope)||':'||(company_id IS NULL) FROM audit.events WHERE action='create' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'platform:0:true');
   assert.ok(invitation);
   assert.equal((await redeem(second, invitation, password)).url, '/entrar');
   assert.equal((await login(second, 'beta.office', password)).url, '/');
   const beta = await idFor('beta.office');
   assert.equal((await second.get('/administracao/usuarios')).status, 403);
-  assert.equal((await act({ action: 'grant_company', user: beta, company: 2, role: 'viewer' })).status, 200);
+  assert.equal((await second.get('/administracao/sessoes')).status, 403);
+  assert.equal((await second.get('/administracao/auditoria')).status, 403);
   assert.equal((await act({ action: 'grant_company', user: beta, company: 99999, role: 'viewer' })).status, 400);
   assert.equal(db("SELECT scope_kind||':'||company_id||':'||company_scope::text FROM audit.events WHERE action='grant_company' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'companies:2:{2}');
   const options = await second.get('/api/esocial/consulta/empresas');
@@ -272,7 +284,13 @@ try {
 
   await second.visit('/conta/sessoes');
   const betaSession = await second.evalPage('document.querySelector("button[name=session]").value');
-  assert.equal((await act({ action: 'revoke', user: beta, session: betaSession })).status, 200);
+  db("UPDATE auth.sessions SET seen_at=clock_timestamp()-interval '7 minutes' WHERE id=" + "'" + betaSession + "'");
+  const sessions = await first.get('/administracao/sessoes');
+  assert.equal(sessions.status, 200);
+  assert.match(sessions.text, /beta\.office/);
+  assert.match(sessions.text, /Ociosa/);
+  assert.ok(Number(db("SELECT count(*) FROM auth.sessions WHERE id='" + betaSession + "' AND last_ip IS NOT NULL")) > 0);
+  assert.equal((await first.post('/administracao/sessoes', { action: 'revoke', user: beta, session: betaSession })).url, '/administracao/sessoes');
   assert.equal((await second.get('/api/esocial/consulta/empresas')).status, 401);
   assert.equal((await login(second, 'beta.office', password)).url, '/');
   db("UPDATE auth.sessions s SET idle_until=clock_timestamp()-interval '1 second' FROM auth.users u WHERE s.user_id=u.id AND u.login='beta.office'");
@@ -300,6 +318,7 @@ try {
     assert.equal(result.status, 401);
   }
   assert.equal(limited, true);
+  assert.match((await first.get('/administracao/auditoria?security=true&days=1')).text, /Limite de tentativas de entrada atingido/);
   const gammaCode = secretFrom(await act({ action: 'create', login: 'gamma.office' }));
   assert.ok(gammaCode);
   assert.equal((await redeem(second, gammaCode, password)).url, '/entrar');
