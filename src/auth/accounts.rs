@@ -10,9 +10,13 @@ use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+mod admin_access;
+mod admin_jobs;
 mod admin_panel;
+mod admin_system;
 mod administration;
 mod pages;
+pub use admin_system::AdminRuntime;
 pub use administration::{bootstrap_admin, provision};
 pub(super) use pages::denied_page;
 
@@ -32,6 +36,17 @@ pub fn routes<S: Clone + Send + Sync + 'static>(service: Service) -> Router<S> {
             "/administracao/sessoes",
             get(admin_panel::sessions).post(administration::terminate_session),
         )
+        .route("/administracao/funcoes", get(admin_access::roles))
+        .route(
+            "/administracao/empresas",
+            get(admin_access::companies).post(administration::bulk_companies),
+        )
+        .route("/administracao/processamentos", get(admin_jobs::jobs))
+        .route("/administracao/seguranca", get(admin_panel::security))
+        .route("/administracao/saude", get(admin_system::health))
+        .route("/administracao/configuracoes", get(admin_system::settings))
+        .route("/administracao/diagnostico", get(admin_system::diagnostics))
+        .route("/administracao/ajuda", get(admin_system::help))
         .route("/administracao/auditoria", get(admin_panel::audit))
         .route("/ajuda", get(pages::help))
         .layer(DefaultBodyLimit::max(16 * 1024))

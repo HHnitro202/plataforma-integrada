@@ -79,8 +79,7 @@ p { color: var(--muted); }
 .metrics small { display: block; color: #516b85; font-size: .8rem; }
 .metrics strong { display: block; margin-top: .45rem; font-size: clamp(1rem, 2vw, 1.45rem); }
 .online { color: #28725b; }
-.dashboard-administration, .dashboard-module { margin-top: 1.2rem; }
-.dashboard-module { padding-block: .8rem; border-top: 1px solid var(--line); }
+.dashboard-module { margin-top: 1.2rem; padding-block: .8rem; border-top: 1px solid var(--line); }
 code { padding: .15rem .3rem; border-radius: 4px; background: #edf2f8; white-space: normal; overflow-wrap: anywhere; }
 
 @media (max-width: 950px) {

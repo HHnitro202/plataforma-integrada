@@ -101,6 +101,12 @@ impl Storage {
         Ok(())
     }
 
+    pub(super) fn available_bytes(&self) -> Result<u64> {
+        self.check_access()?;
+        let volume = rustix::fs::fstatvfs(&self.directory)?;
+        Ok(volume.f_bavail.saturating_mul(volume.f_frsize))
+    }
+
     pub fn name(&self, id: Uuid) -> PathBuf {
         self.root.join(id.to_string())
     }

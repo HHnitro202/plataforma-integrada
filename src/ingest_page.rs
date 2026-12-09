@@ -830,7 +830,7 @@ fn display_time(value: &str) -> String {
     value.into()
 }
 
-fn error_label(code: &str) -> &'static str {
+pub(crate) fn error_label(code: &str) -> &'static str {
     match code {
         "source_limit" => "O arquivo excede o limite de tamanho ou está vazio.",
         "archive_limit" => "A estrutura ou expansão do ZIP excede os limites.",

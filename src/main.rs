@@ -103,6 +103,10 @@ async fn main() -> anyhow::Result<()> {
             move || shell(options.clone())
         })
         .fallback(leptos_axum::file_and_error_handler(shell))
+        .layer(axum::Extension(auth::AdminRuntime::new(
+            ingestion.clone(),
+            network.mode,
+        )))
         .layer(middleware::from_fn_with_state(access, auth::protect))
         .with_state(options);
     let web = async {
@@ -150,8 +154,10 @@ async fn main() -> anyhow::Result<()> {
             result = &mut web => return result,
             result = processor => {
                 if let Some(result) = result {
-                    // Let the active worker join its tasks before stopping the web listener.
-                    return result;
+                    match result {
+                        Ok(()) => eprintln!("The development import processor stopped. Web access remains available."),
+                        Err(error) => eprintln!("The development import processor failed: {error:#}"),
+                    }
                 }
             }
         }

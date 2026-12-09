@@ -103,6 +103,7 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
                 | "/conta/sessoes"
                 | "/administracao/usuarios"
                 | "/administracao/sessoes"
+                | "/administracao/empresas"
         );
     let dashboard_read = method == Method::POST && path == "/api/platform-status";
     if !matches!(method, Method::GET | Method::HEAD) {

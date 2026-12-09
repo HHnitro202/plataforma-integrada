@@ -6,16 +6,32 @@ use leptos_router::{
     path, StaticSegment,
 };
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct DashboardStatus {
+    #[serde(flatten)]
+    status: platform_core::PlatformStatus,
+    can_open_admin_console: bool,
+}
+
 #[server(endpoint = "platform-status")]
-pub async fn platform_status() -> Result<platform_core::PlatformStatus, ServerFnError> {
-    use_context::<axum::http::request::Parts>()
+pub async fn platform_status() -> Result<DashboardStatus, ServerFnError> {
+    let who = use_context::<axum::http::request::Parts>()
         .and_then(|parts| parts.extensions.get::<crate::auth::Principal>().cloned())
-        .ok_or_else(|| ServerFnError::new("Sessão encerrada"))?
-        .dashboard(
-            crate::db::pool().map_err(|_| ServerFnError::new("Banco de dados indisponível"))?,
-        )
+        .ok_or_else(|| ServerFnError::new("Sessão encerrada"))?;
+    let unavailable = |_| ServerFnError::new("Banco de dados indisponível");
+    let db = crate::db::pool().map_err(unavailable)?;
+    let status = who
+        .dashboard(db)
         .await
-        .map_err(|_| ServerFnError::new("Banco de dados indisponível"))
+        .map_err(|_| ServerFnError::new("Banco de dados indisponível"))?;
+    let can_open_admin_console = who
+        .can_open_admin_console(db)
+        .await
+        .map_err(|_| ServerFnError::new("Banco de dados indisponível"))?;
+    Ok(DashboardStatus {
+        status,
+        can_open_admin_console,
+    })
 }
 
 pub fn shell(options: LeptosOptions) -> impl IntoView {
@@ -92,7 +108,6 @@ fn PlatformLayout() -> impl IntoView {
                     } else {
                         pathname.with(|path| match path.as_str() {
                             "/empresas" => "Cadastro / Empresas",
-                            "/administracao" => "Plataforma / Administração",
                             _ => "Plataforma / Visão geral",
                         })
                     }}</span>
@@ -129,7 +144,19 @@ fn Dashboard() -> impl IntoView {
     let status = Resource::new(move || refresh.get(), |_| platform_status());
     view! {
         <section class="content">
-            <h1>"Visão geral"</h1>
+            <div class="section-head">
+                <h1>"Visão geral"</h1>
+                <Suspense fallback=|| ()>
+                    {move || {
+                        status.get()
+                            .and_then(Result::ok)
+                            .filter(|status| status.can_open_admin_console)
+                            .map(|_| view! {
+                                <a class="primary" href="/administracao" rel="external">"Administração"</a>
+                            })
+                    }}
+                </Suspense>
+            </div>
             <p class="lead">"Consulte os cadastros, as importações e os resultados do escritório."</p>
             <section aria-labelledby="dashboard-operation">
                 <div class="section-head">
@@ -141,15 +168,14 @@ fn Dashboard() -> impl IntoView {
                         Ok(status) => view! {
                             <div class="metrics">
                                 <article><small>"PostgreSQL"</small><strong class="online">"Conectado"</strong></article>
-                                <article><small>"Empresas cadastradas"</small><strong>{status.companies}</strong></article>
-                                <article><small>"Tarefas em fila"</small><strong>{status.queued}</strong></article>
-                                <article><small>"Tarefas concluídas"</small><strong>{status.completed}</strong></article>
+                                <article><small>"Empresas cadastradas"</small><strong>{status.status.companies}</strong></article>
+                                <article><small>"Tarefas em fila"</small><strong>{status.status.queued}</strong></article>
+                                <article><small>"Tarefas concluídas"</small><strong>{status.status.completed}</strong></article>
                             </div>
                         }.into_any(),
                         Err(_) => view! { <p class="payroll-error" role="status">"Não foi possível consultar o banco de dados."</p> }.into_any(),
                     })}
                 </Suspense>
-                <p class="dashboard-administration"><a href="/administracao" rel="external">"Administração"</a></p>
             </section>
             <section class="dashboard-module" aria-labelledby="dashboard-department">
                 <h2 id="dashboard-department">"Departamento Pessoal"</h2>

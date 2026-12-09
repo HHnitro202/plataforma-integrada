@@ -6,7 +6,7 @@ mod session;
 pub(crate) mod transaction;
 
 pub use self::guard::reload_route;
-pub use accounts::{bootstrap_admin, provision};
+pub use accounts::{bootstrap_admin, provision, AdminRuntime};
 pub use crypto::read_bootstrap_password;
 pub use guard::{protect, routes, VerifiedOrigin};
 pub use network::{Network, TransportMode};
@@ -209,6 +209,19 @@ impl Principal {
 
     pub async fn global(&self, db: &PgPool, permission: &str) -> Result<()> {
         global(db, self.user_id, self.session_id, permission)
+            .await?
+            .then_some(())
+            .ok_or(Error::Denied)
+    }
+
+    pub(crate) async fn can_open_admin_console(&self, db: &PgPool) -> Result<bool> {
+        Ok(!self.must_change_password
+            && self.has_global(db, "users.manage").await?
+            && self.has_global(db, "audit.read").await?)
+    }
+
+    async fn require_admin_console(&self, db: &PgPool) -> Result<()> {
+        self.can_open_admin_console(db)
             .await?
             .then_some(())
             .ok_or(Error::Denied)

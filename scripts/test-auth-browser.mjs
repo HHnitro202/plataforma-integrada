@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { writeFile, unlink } from 'node:fs/promises';
+import { mkdir, writeFile, unlink } from 'node:fs/promises';
 const origin = process.env.IDENTITY_TEST_ORIGIN;
 const url = new URL(origin);
 assert.equal(url.origin, origin);
@@ -14,7 +14,7 @@ const cookies = secure ?
   {session:'platform-dev-session', csrf:'platform-dev-csrf', entry:'platform-dev-entry'};
 const database = process.env.IDENTITY_TEST_DATABASE || 'identity_test';
 const pgPort = process.env.IDENTITY_TEST_PG_PORT || '55489';
-assert.match(database, /^identity_(?:test|http|https|proxy|admin_panel_test)$/);
+assert.match(database, /^identity_(?:test|http|https|proxy|admin_panel_test|console_test|console_tls_test|console_navigation_test)$/);
 assert.match(pgPort, /^\d{1,5}$/);
 const debuggerUrl = process.env.IDENTITY_TEST_CDP;
 const bootstrap = process.env.IDENTITY_TEST_ENROLLMENT;
@@ -76,6 +76,14 @@ async function browser() {
   }
   return {
     visit, evalPage,
+    async screenshot(path, width, height) {
+      await rpc('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: false}, sessionId);
+      const image = await rpc('Page.captureScreenshot', {format: 'png'}, sessionId);
+      await writeFile(path, Buffer.from(image.data, 'base64'), {mode: 0o600});
+    },
+    async viewport(width, height) {
+      await rpc('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: false}, sessionId);
+    },
     post: (path, form) => request(path, { method: 'POST', body: form }),
     async cookies() { return (await rpc('Network.getCookies', { urls: [origin] }, sessionId)).cookies; },
     async clear(name) { await rpc('Network.deleteCookies', { name, url: origin }, sessionId); },
@@ -124,6 +132,10 @@ async function idFor(login) {
   return first.evalPage(`[...document.querySelectorAll('details')].find(el => el.querySelector('summary').textContent.startsWith(${JSON.stringify(login + ' ·')})).querySelector('input[name=user]').value`);
 }
 try {
+  await second.visit('/');
+  assert.equal(await second.evalPage('location.pathname'), '/entrar');
+  assert.equal((await second.get('/administracao')).url, '/entrar');
+  assert.equal(await second.evalPage(`document.querySelectorAll('a[href="/administracao"]').length`), 0);
   assert.equal((await redeem(first, bootstrap, password)).url, '/entrar');
   assert.equal((await redeem(second, bootstrap, password)).status, 401);
   const unknown = await login(second, 'unknown.example', password);
@@ -188,6 +200,16 @@ try {
   assert.equal((await first.call('/api/esocial/import-jobs/batches',
     {files: [{name:'fictional.xml', bytes:32}]})).status, 403);
 
+  const consoleLink = 'a[href="/administracao"]';
+  const linkScript = 'document.querySelectorAll(' + JSON.stringify(consoleLink) + ')';
+  await first.visit('/');
+  assert.equal(await first.evalPage(linkScript + '.length'), 1);
+  await first.evalPage(linkScript + '[0].click()');
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (await first.evalPage('location.pathname') === '/administracao') break;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  assert.equal(await first.evalPage('location.pathname'), '/administracao');
   const overview = await first.get('/administracao');
   assert.equal(overview.status, 200);
   assert.match(overview.text, /Sessões ociosas/);
@@ -205,11 +227,121 @@ try {
   assert.equal((await redeem(second, invitation, password)).url, '/entrar');
   assert.equal((await login(second, 'beta.office', password)).url, '/');
   const beta = await idFor('beta.office');
+  await second.visit('/');
+  assert.equal(await second.evalPage(linkScript + '.length'), 0);
+  assert.equal((await second.get('/administracao')).status, 403);
+  assert.equal(JSON.parse((await second.post('/api/platform-status', {})).text).can_open_admin_console, false);
   assert.equal((await second.get('/administracao/usuarios')).status, 403);
   assert.equal((await second.get('/administracao/sessoes')).status, 403);
   assert.equal((await second.get('/administracao/auditoria')).status, 403);
-  assert.equal((await act({ action: 'grant_company', user: beta, company: 99999, role: 'viewer' })).status, 400);
+  assert.equal((await act({ action: 'grant_company', user: beta, company: 99999, role: 'viewer' })).status, 403);
   assert.equal(db("SELECT scope_kind||':'||company_id||':'||company_scope::text FROM audit.events WHERE action='grant_company' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'companies:2:{2}');
+  const adminViews = [
+    ['', 'Painel administrativo'],
+    ['/usuarios', 'Administração de usuários'],
+    ['/funcoes?user=' + beta, 'Permissões efetivas de beta.office'],
+    ['/empresas?company=2', 'Acesso às empresas'],
+    ['/sessoes', 'Sessões da plataforma'],
+    ['/processamentos', 'Processamentos'],
+    ['/auditoria', 'Auditoria da plataforma'],
+    ['/seguranca', 'Segurança'],
+    ['/saude', 'Saúde do sistema'],
+    ['/configuracoes', 'Configurações'],
+    ['/diagnostico', 'Diagnóstico'],
+    ['/ajuda', 'Ajuda administrativa'],
+  ];
+  if (process.env.IDENTITY_TEST_ADMIN_CONSOLE === '1') {
+    db("DELETE FROM auth.role_permissions WHERE role='administrator' AND permission='audit.read'");
+    try {
+      assert.equal((await first.get('/administracao')).status, 403);
+      assert.equal(JSON.parse((await first.post('/api/platform-status', {})).text).can_open_admin_console, false);
+      const deniedHome = await first.get('/');
+      assert.doesNotMatch(deniedHome.text, /href="\/administracao"/);
+    } finally {
+      db("INSERT INTO auth.role_permissions(role,permission) VALUES('administrator','audit.read')");
+    }
+    for (const [path, heading] of adminViews) {
+      const authorized = await first.get('/administracao' + path);
+      assert.equal(authorized.status, 200, path + ': ' + authorized.text.slice(0,180));
+      assert.ok(authorized.text.includes(heading), path + ': ' + heading);
+      assert.equal(authorized.cache, 'no-store');
+      assert.equal((await second.get('/administracao' + path)).status, 403);
+    }
+    assert.equal((await first.get('/administracao/usuarios?q=unknown.example')).text.includes('Nenhuma conta encontrada'), true);
+    const health = await first.get('/administracao/saude');
+    assert.doesNotMatch(health.text, /postgresql:\/\/|DATABASE_URL|ESOCIAL_STORAGE_DIR/);
+    assert.match(health.text, /Processador eSocial<\/th><td>Indisponível/);
+    if (process.env.IDENTITY_TEST_DEGRADED_STORAGE === '1') {
+      assert.match(health.text, /Armazenamento gerenciado<\/th><td>Indisponível/);
+    } else {
+      assert.match(health.text, /Armazenamento gerenciado<\/th><td>Disponível/);
+    }
+    assert.equal((await first.post('/administracao/empresas', {
+      users:'beta.office\nmissing.office', company:1, role:'viewer', operation:'grant',
+    })).status, 400);
+    const count = () => db("SELECT count(*) FROM auth.company_roles r JOIN auth.users u ON u.id=r.user_id WHERE r.company_id=1 AND r.role='viewer' AND u.login='beta.office'");
+    assert.equal(count(), '0');
+    const grant = {users:'beta.office', company:1, role:'viewer', operation:'grant'};
+    const revoke = {...grant, operation:'remove'};
+    assert.equal((await second.post('/administracao/empresas', grant)).status, 403);
+    const duplicates = await Promise.all([
+      first.post('/administracao/empresas', grant), first.post('/administracao/empresas', grant),
+    ]);
+    for (const result of duplicates) assert.equal(result.url, '/administracao/empresas');
+    assert.equal(count(), '1');
+    assert.equal(db("SELECT count(*) FROM audit.events WHERE company_id=1 AND action='grant_company'"), '1');
+    assert.equal((await first.post('/administracao/empresas', revoke)).url, '/administracao/empresas');
+    assert.equal(count(), '0');
+    assert.equal(db("SELECT count(*) FROM audit.events WHERE company_id=1 AND action='remove_company'"), '1');
+    const audit = await first.get('/administracao/auditoria?action=remove_company&company=1');
+    assert.match(audit.text, /remove_company/);
+    const entry = db("SELECT id FROM audit.events WHERE company_id=1 AND action='remove_company'");
+    assert.match((await first.get('/administracao/auditoria?event=' + entry)).text, /Evento de auditoria/);
+    assert.equal((await second.get('/administracao/auditoria?event=' + entry)).status, 403);
+    db("INSERT INTO jobs.queue(kind) VALUES ('system.probe')");
+    assert.match((await first.get('/administracao/processamentos?module=platform')).text, /Verificação da fila/);
+    const masked = db("INSERT INTO audit.events(actor_kind,action,resource,outcome,request_id,scope_kind) VALUES ('console','fictional_unknown_scope','access','failure',gen_random_uuid(),'unknown') RETURNING id");
+    assert.equal((await first.get('/administracao/auditoria?event=' + masked)).status, 403);
+    const crossScope = db("INSERT INTO audit.events(actor_kind,action,resource,outcome,request_id,scope_kind,company_scope) VALUES ('console','fictional_two_companies','access','success',gen_random_uuid(),'companies',ARRAY[1,2]) RETURNING id");
+    assert.equal((await first.get('/administracao/auditoria?event=' + crossScope)).status, 200);
+    db("DELETE FROM auth.role_permissions WHERE role='administrator' AND permission='companies.access'");
+    try {
+      assert.equal((await first.get('/administracao/empresas?company=2')).status, 403);
+      assert.equal((await first.get('/administracao/auditoria?event=' + crossScope)).status, 403);
+      assert.equal((await first.post('/administracao/empresas', grant)).status, 403);
+    } finally {
+      db("INSERT INTO auth.role_permissions(role,permission) VALUES('administrator','companies.access')");
+    }
+    const captures = process.env.IDENTITY_TEST_SCREENSHOTS;
+    if (captures) {
+      await mkdir(captures, {recursive:true, mode:0o700});
+      for (const [path] of adminViews) {
+        const full='/administracao' + path;
+        await first.visit(full);
+        assert.equal(await first.evalPage('location.pathname'), full.split('?')[0]);
+        const name=path.split('?')[0].slice(1) || 'visao-geral';
+        await first.screenshot(captures + '/' + name + '.png', 1440, 1000);
+      }
+      await first.viewport(390, 844);
+      for (const [path] of adminViews) {
+        await first.visit('/administracao' + path);
+        const viewport = await first.evalPage('({width:document.documentElement.clientWidth, content:document.documentElement.scrollWidth})');
+        assert.ok(viewport.content <= viewport.width + 1, path + ': ' + JSON.stringify(viewport));
+      }
+      await first.visit('/administracao');
+      await first.screenshot(captures + '/visao-geral-mobile.png', 390, 844);
+      await first.viewport(1440, 1000);
+    }
+    await first.visit('/');
+    console.log('Administration console authorization, bulk assignments, audit, and scoped queue passed');
+    if (process.env.IDENTITY_TEST_DEGRADED_STORAGE === '1') {
+      console.log('Authenticated console remains available with failed storage at ' + origin);
+      await first.close();
+      await second.close();
+      socket.close();
+      process.exit(0);
+    }
+  }
   const options = await second.get('/api/esocial/consulta/empresas');
   assert.equal(options.cache, 'no-store');
   assert.deepEqual(JSON.parse(options.text).map(company => company.id), [2]);

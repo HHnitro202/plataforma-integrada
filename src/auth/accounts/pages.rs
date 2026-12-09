@@ -1,6 +1,6 @@
 use super::{session, Error, Principal, Result, Service};
 use axum::{
-    extract::{Extension, State},
+    extract::{Extension, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
 };
@@ -161,13 +161,33 @@ pub async fn sessions(
     ))
 }
 
-type UserRow = (Uuid, String, bool, bool, Vec<String>);
+#[derive(sqlx::FromRow)]
+struct UserRow {
+    id: Uuid,
+    login: String,
+    disabled: bool,
+    enrolled: bool,
+    roles: Vec<String>,
+    created: String,
+    signed_in: Option<String>,
+    active: i64,
+    rotation: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+pub struct UserFilters {
+    q: Option<String>,
+    status: Option<String>,
+    page: Option<u32>,
+}
+
 pub async fn users(
     State(service): State<Service>,
     headers: HeaderMap,
     Extension(who): Extension<Principal>,
+    Query(filters): Query<UserFilters>,
 ) -> Result<Html<String>> {
-    users_page(&service, &headers, &who, None).await
+    render_users(&service, &headers, &who, None, filters).await
 }
 
 pub(super) async fn users_page(
@@ -176,33 +196,100 @@ pub(super) async fn users_page(
     who: &Principal,
     retry: Option<(&super::administration::AdminEdit, &str)>,
 ) -> Result<Html<String>> {
+    let filters = UserFilters::default();
+    render_users(service, headers, who, retry, filters).await
+}
+
+async fn render_users(
+    service: &Service,
+    headers: &HeaderMap,
+    who: &Principal,
+    retry: Option<(&super::administration::AdminEdit, &str)>,
+    filters: UserFilters,
+) -> Result<Html<String>> {
+    use super::{
+        admin_access::url_value,
+        admin_jobs::option,
+        admin_panel::{pagination, render, Section, PAGE_SIZE},
+    };
     who.global(&service.pool, "users.manage").await?;
-    let users: Vec<UserRow> = sqlx::query_as(
-        "SELECT u.id,u.login,u.disabled_at IS NOT NULL,u.password_phc IS NOT NULL,
-        ARRAY(SELECT role FROM auth.global_roles g WHERE g.user_id=u.id ORDER BY role)
-        FROM auth.users u ORDER BY login LIMIT 200",
-    )
-    .fetch_all(&service.pool)
-    .await?;
-    let companies: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id,legal_name FROM core.companies ORDER BY legal_name,id LIMIT 500")
-            .fetch_all(&service.pool)
-            .await?;
+    let scope = who.scope(&service.pool, "companies.access").await?;
+    let q = filters.q.as_deref().unwrap_or("").trim();
+    let status = filters.status.as_deref().unwrap_or("");
+    let page = filters.page.unwrap_or(1).clamp(1, 10_000);
+    if q.len() > 128 || !matches!(status, "" | "enabled" | "disabled" | "pending" | "rotation") {
+        return Err(Error::Input);
+    }
+    let mut users:Vec<UserRow>=sqlx::query_as(
+        "WITH directory AS (
+            SELECT id,login,disabled_at,password_phc IS NOT NULL AS enrolled,
+                 created_at,must_change_password AS rotation,credential_version
+            FROM auth.users WHERE ($1='' OR strpos(login,lower($1))>0)
+              AND ($2='' OR ($2='enabled' AND disabled_at IS NULL)
+                 OR ($2='disabled' AND disabled_at IS NOT NULL)
+                 OR ($2='pending' AND disabled_at IS NULL AND password_phc IS NULL)
+                 OR ($2='rotation' AND disabled_at IS NULL AND password_phc IS NOT NULL AND must_change_password))
+              AND ($5::uuid IS NULL OR id=$5)
+            ORDER BY login LIMIT $3 OFFSET $4
+        ), logins AS (
+            SELECT e.actor_id,max(e.occurred_at) AS last_at FROM audit.events e
+            JOIN directory d ON d.id=e.actor_id
+            WHERE e.scope_kind='platform' AND e.action='login' AND e.outcome='success' GROUP BY e.actor_id
+        ), live AS (
+            SELECT s.user_id,count(*) AS total FROM auth.sessions s JOIN directory d ON d.id=s.user_id
+            WHERE s.revoked_at IS NULL AND d.disabled_at IS NULL
+              AND s.idle_until>now() AND s.absolute_until>now()
+              AND s.credential_version=d.credential_version GROUP BY s.user_id
+        )
+        SELECT d.id,d.login,d.disabled_at IS NOT NULL AS disabled,d.enrolled,d.rotation,
+          ARRAY(SELECT role FROM auth.global_roles g WHERE g.user_id=d.id ORDER BY role) AS roles,
+          to_char(d.created_at,'DD/MM/YYYY') AS created,to_char(l.last_at,'DD/MM/YYYY HH24:MI TZ') AS signed_in,
+          coalesce(live.total,0) AS active
+        FROM directory d LEFT JOIN logins l ON l.actor_id=d.id LEFT JOIN live ON live.user_id=d.id
+        ORDER BY d.login",
+    ).bind(q).bind(status).bind(PAGE_SIZE+1).bind((i64::from(page)-1)*PAGE_SIZE)
+     .bind(retry.and_then(|(input,_)|input.user)).fetch_all(&service.pool).await?;
+    let more = users.len() > PAGE_SIZE as usize;
+    users.truncate(PAGE_SIZE as usize);
+    let ids: Vec<_> = users.iter().map(|row| row.id).collect();
+    let companies:Vec<(i64,String)>=sqlx::query_as(
+        "SELECT id,legal_name FROM core.companies WHERE id=ANY($1) ORDER BY legal_name,id LIMIT 500",
+    ).bind(&scope).fetch_all(&service.pool).await?;
     let grants: Vec<(Uuid, i64, String, String)> = sqlx::query_as(
         "SELECT r.user_id,r.company_id,c.legal_name,r.role FROM auth.company_roles r
-        JOIN core.companies c ON c.id=r.company_id ORDER BY c.legal_name,r.role LIMIT 3000",
+         JOIN core.companies c ON c.id=r.company_id WHERE r.user_id=ANY($1) AND c.id=ANY($2)
+         ORDER BY c.legal_name,r.role LIMIT 3000",
     )
+    .bind(ids)
+    .bind(scope)
     .fetch_all(&service.pool)
     .await?;
-    Ok(super::admin_panel::render(
-        super::admin_panel::Section::Users,
+
+    let mut search = format!(
+        r#"<form method="get" class="admin-filters"><label>Nome de usuário <input name="q" maxlength="128" value="{}"></label><label>Situação <select name="status">"#,
+        escape(q)
+    );
+    for (value, label) in [
+        ("", "Todas"),
+        ("enabled", "Habilitado"),
+        ("disabled", "Desabilitado"),
+        ("pending", "Aguardando ativação"),
+        ("rotation", "Troca de senha pendente"),
+    ] {
+        option(&mut search, value, label, value == status);
+    }
+    search.push_str("</select></label><button>Buscar</button></form>");
+    let mut body = user_body(users, companies, grants, retry, &search);
+    body.push_str(&pagination(
+        "/administracao/usuarios",
+        &format!("&amp;q={}&amp;status={status}", url_value(q)),
+        page,
+        more,
+    ));
+    Ok(render(
+        Section::Users,
         "Administração de usuários",
-        &protect_forms(
-            service,
-            user_body(users, companies, grants, retry),
-            headers,
-            who,
-        )?,
+        &protect_forms(service, body, headers, who)?,
     ))
 }
 
@@ -211,6 +298,7 @@ fn user_body(
     companies: Vec<(i64, String)>,
     grants: Vec<(Uuid, i64, String, String)>,
     retry: Option<(&super::administration::AdminEdit, &str)>,
+    search: &str,
 ) -> String {
     let (draft, alert) = retry.map_or((None, String::new()), |(input, message)| {
         (
@@ -255,8 +343,23 @@ fn user_body(
         )
         .expect("String");
     }
-    body.push_str(r#"</select></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2><p>Administradores têm acesso a todas as empresas. Use as permissões por empresa para operadores e leitores.</p>"#);
-    for (id, login, disabled, enrolled, roles) in users {
+    body.push_str(r#"</select></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2><p>O acesso depende das permissões registradas no perfil e dos vínculos por empresa.</p>"#);
+    body.push_str(search);
+    if users.is_empty() {
+        body.push_str("<p>Nenhuma conta encontrada nesta página.</p>");
+    }
+    for UserRow {
+        id,
+        login,
+        disabled,
+        enrolled,
+        roles,
+        created,
+        signed_in,
+        active,
+        rotation,
+    } in users
+    {
         let current = draft.filter(|entry| entry.user == Some(id));
         let open = if current.is_some() { " open" } else { "" };
         let selected = |role| {
@@ -301,9 +404,11 @@ fn user_body(
                 _ => None,
             })
             .collect();
-        write!(body,r#"<details{open}><summary>{} · {status} · {}</summary><form method="post"><input type="hidden" name="user" value="{id}"><button name="action" value="{edit}">{label}</button><button name="action" value="reset">Gerar código de recuperação</button><button name="action" value="revoke">Encerrar todas as sessões</button></form><h3>Permissões da plataforma</h3><form method="post"><input type="hidden" name="user" value="{id}"><label>Perfil <select name="role"><option value="administrator"{administrator}>Administrador</option><option value="maintenance"{maintenance}>Manutenção restrita</option></select></label><button name="action" value="grant_global">Conceder</button><button name="action" value="remove_global">Remover</button></form><h3>Empresas autorizadas</h3><ul>"#,
-            escape(&login), names.join(", ")).expect("String");
+        write!(body,r#"<details{open}><summary>{} · {status} · {} · {active} sessões</summary><form method="post"><input type="hidden" name="user" value="{id}"><button name="action" value="{edit}">{label}</button><button name="action" value="reset">Gerar código de recuperação</button></form><details class="admin-confirm"><summary>Encerrar todas as sessões</summary><p>Confirme para desconectar a conta em todos os dispositivos.</p><form method="post"><input type="hidden" name="user" value="{id}"><button name="action" value="revoke">Confirmar encerramento</button></form></details><h3>Permissões da plataforma</h3><form method="post"><input type="hidden" name="user" value="{id}"><label>Perfil <select name="role"><option value="administrator"{administrator}>Administrador</option><option value="maintenance"{maintenance}>Manutenção restrita</option></select></label><button name="action" value="grant_global">Conceder</button><button name="action" value="remove_global">Remover</button></form><h3>Empresas autorizadas</h3><ul>"#,
+            escape(&login), if names.is_empty() { "Sem perfil global".to_owned() } else { names.join(", ") }).expect("String");
+        let mut assignments = 0;
         for (_, _, name, role) in grants.iter().filter(|row| row.0 == id) {
+            assignments += 1;
             let role = if role == "operator" {
                 "Operador"
             } else {
@@ -311,7 +416,12 @@ fn user_body(
             };
             write!(body, "<li>{} · {role}</li>", escape(name)).expect("String");
         }
-        write!(body,r#"</ul><form method="post"><input type="hidden" name="user" value="{id}"><label>Empresa <select name="company" required>{options}</select></label><label>Perfil <select name="role"><option value="operator"{operator}>Operador</option><option value="viewer"{viewer}>Leitor</option></select></label><button name="action" value="grant_company">Conceder</button><button name="action" value="remove_company">Remover</button></form>"#).expect("String");
+        if assignments == 0 {
+            body.push_str("<li>Nenhum vínculo direto visível.</li>");
+        }
+        write!(body,r#"</ul><p>Criada em {created} · Último acesso: {} · {}</p><p><a href="/administracao/funcoes?user={id}">Permissões efetivas</a> · <a href="/administracao/empresas?user={id}">Consultar vínculos</a></p>"#,
+            escape(signed_in.as_deref().unwrap_or("Sem registro")),if rotation && enrolled { "Troca de senha pendente" } else { "Sem troca obrigatória pendente" }).unwrap();
+        write!(body,r#"<form method="post"><input type="hidden" name="user" value="{id}"><label>Empresa <select name="company" required>{options}</select></label><label>Perfil <select name="role"><option value="operator"{operator}>Operador</option><option value="viewer"{viewer}>Leitor</option></select></label><button name="action" value="grant_company">Conceder</button><button name="action" value="remove_company">Remover</button></form>"#).expect("String");
         body.push_str("</details>");
     }
     body.push_str(&help_link("usuarios"));

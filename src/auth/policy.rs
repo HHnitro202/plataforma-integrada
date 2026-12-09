@@ -7,10 +7,19 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
     let needs = match path {
         "/" | "/entrar" | "/sair" | "/ativar-conta" | "/conta/senha" | "/conta/sessoes"
         | "/ajuda" => return Ok(()),
-        "/administracao" | "/administracao/usuarios" | "/administracao/sessoes" => {
-            return who.global(db, "users.manage").await
+        "/administracao" => return who.require_admin_console(db).await,
+        "/administracao/usuarios"
+        | "/administracao/sessoes"
+        | "/administracao/funcoes"
+        | "/administracao/empresas"
+        | "/administracao/processamentos"
+        | "/administracao/saude"
+        | "/administracao/configuracoes"
+        | "/administracao/diagnostico"
+        | "/administracao/ajuda" => return who.global(db, "users.manage").await,
+        "/administracao/auditoria" | "/administracao/seguranca" => {
+            return who.global(db, "audit.read").await
         }
-        "/administracao/auditoria" => return who.global(db, "audit.read").await,
         "/api/platform-status" => return Ok(()),
         "/empresas"
         | "/departamento-pessoal/trabalhadores"

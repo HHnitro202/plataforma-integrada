@@ -1,0 +1,55 @@
+# Console de administração
+
+Na página **Visão geral**, selecione **Administração** ao lado do título. O link aparece para contas com as permissões de administração de usuários e leitura de auditoria. As telas são renderizadas no servidor. O navegador recebe somente os dados necessários à tela, com `Cache-Control: no-store`.
+
+| Caminho | Tela | Permissão |
+| --- | --- | --- |
+| `GET /administracao` | Visão geral | `users.manage` e `audit.read` |
+| `GET /administracao/usuarios` | Diretório, busca e ações de conta | `users.manage` |
+| `POST /administracao/usuarios` | Criação, recuperação, status, funções e revogação em massa de sessões | `users.manage`, sessão recente e escopo quando houver empresa |
+| `GET /administracao/funcoes` | Matriz de funções e origem das permissões efetivas | `users.manage` |
+| `GET /administracao/empresas` | Atribuições por usuário ou por empresa | `users.manage` e escopo das empresas exibidas |
+| `POST /administracao/empresas` | Conceder ou remover vínculos por empresa em lote | `users.manage`, sessão recente e `companies.access` na empresa |
+| `GET /administracao/sessoes` | Sessões vigentes | `users.manage` |
+| `POST /administracao/sessoes` | Revogação individual | `users.manage` e sessão recente |
+| `GET /administracao/processamentos` | Fila e importações visíveis | `users.manage`; eSocial também exige acesso a `imports.history` |
+| `GET /administracao/auditoria` | Eventos e seus detalhes | `audit.read`; eventos de negócio exigem acesso a todas as empresas do evento |
+| `GET /administracao/seguranca` | Indicadores de autenticação e contas | `audit.read` |
+| `GET /administracao/saude`, `/administracao/configuracoes`, `/administracao/diagnostico`, `/administracao/ajuda` | Estado operacional, configuração, diagnóstico e ajuda | `users.manage` |
+
+Toda escrita usa a proteção CSRF existente. Nas atribuições em lote, o servidor resolve os nomes, adquire os guardas dos usuários na ordem estabelecida, revalida a sessão e o acesso à empresa, e registra cada alteração real na mesma transação. Uma repetição idêntica não duplica o vínculo nem a auditoria. Um lote aceita até 20 usuários em uma empresa. A remoção de uma atribuição explícita não remove o acesso concedido por outra função.
+
+## Guia de operação
+
+1. Crie a conta em **Usuários**. Entregue o código de ativação por um canal seguro.
+2. Use **Acesso às empresas** para localizar a conta ou a empresa. Escolha Leitor ou Operador e revise o resultado após salvar.
+3. Abra **Permissões efetivas** na ficha da conta para ver cada permissão e a função que a concede. As funções existentes são consultáveis na matriz e definidas no banco. O modelo vigente permite que permissões explícitas em uma função global cubram todas as empresas. Acesso à folha é sempre verificado pelo servidor pelas permissões efetivas.
+4. Recupere uma conta por meio da ação **Gerar código de recuperação**. Use **Sessões** para revogar uma sessão específica e a ficha de usuário para revogar todas.
+5. Consulte **Processamentos** para identificar a fase e o erro. A aprovação de manutenção continua sendo uma operação do servidor. Use o histórico do eSocial para as ações permitidas à sua conta.
+6. Em **Auditoria**, filtre por data, autor, código da ação, resultado, recurso ou empresa. Abra um evento para copiar sua referência. Eventos com escopo desconhecido ficam fora da consulta.
+7. Em **Saúde do sistema**, compare banco, processador e armazenamento. Espaço livre é medido no volume do armazenamento gerenciado. O cache das sondagens dura até 30 segundos. Para suporte, copie o resumo em **Diagnóstico**.
+
+## Implementação e limitações
+
+- `admin_panel.rs` concentra as telas de visão geral, sessões, segurança e auditoria. `admin_access.rs` inspeciona papéis e relações por empresa. `admin_jobs.rs` consulta a fila existente e reaplica a visibilidade do histórico. `admin_system.rs` expõe sondagens e configurações de implantação, com ajuda em `admin_help.html`.
+- A administração de contas e seus guardas permanecem em `administration.rs`. A camada de autenticação protege tanto a rota quanto o acesso aos recursos dentro das consultas e das transações.
+- A implantação atual não oferece edição de configurações por navegador, funções personalizadas, monitoramento de backups ou atribuição confiável para todos os trabalhos anteriores. A conta de serviço normalmente não lê o histórico de migrações; a saúde informa quando esse estado é desconhecido. Diagnósticos não incluem caminhos, credenciais, tokens ou documentos.
+- As barras de processamento agrupam os trabalhos por data de envio e usam o estado atual de cada trabalho. A lista mostra quantos XML foram registrados quando essa informação está disponível; a fila existente não disponibiliza um percentual confiável para todos os trabalhos.
+
+## Implantação e rollback
+
+Compile o frontend e o servidor pelo fluxo usual (`cargo leptos build`). A aplicação suporta os modos HTTP direto, HTTPS nativo e proxy confiável já configurados. Mantenha a mesma configuração e as credenciais dedicadas ao processador. O administrador inicial continua sendo provisionado em console protegido com `platform-web --provision-admin NOME_DE_USUARIO`. Acompanhe o procedimento de recuperação na documentação de identidade.
+
+Esta mudança usa o esquema até a migração 0016 e não inclui migrações adicionais. Para voltar, restaure o binário e os arquivos de frontend da mesma versão anterior. Alterações de cadastro, atribuições e revogações realizadas no console continuam no banco e na trilha de auditoria.
+
+## Verificação em ambiente descartável
+
+Execute `scripts/verify.sh` para a suíte sintética. Para Chromium, prepare um banco descartável com as migrações atuais e duas empresas fictícias. Inicialize a aplicação e provisione `alpha.admin` pelo console. Use as variáveis de teste descritas na [arquitetura de identidade](multi-user-identity.md), com `IDENTITY_TEST_DATABASE=identity_console_test` ou `identity_console_tls_test`. Em seguida, execute:
+
+```bash
+IDENTITY_TEST_UI=1 IDENTITY_TEST_ADMIN_CONSOLE=1 \
+  IDENTITY_TEST_SCREENSHOTS=/tmp/plataforma-capturas \
+  node scripts/test-auth-browser.mjs
+```
+
+O teste usa dois contextos independentes do Chromium e grava capturas com dados fictícios. Para testar armazenamento indisponível, configure uma origem gerenciada inválida no serviço de teste e use `IDENTITY_TEST_DEGRADED_STORAGE=1`. Esse modo encerra o teste após as verificações administrativas, pois as importações precisam do armazenamento.

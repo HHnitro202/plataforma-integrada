@@ -193,3 +193,13 @@ fn number(name: &'static str, default: u64) -> Result<u64> {
         .transpose()
         .map(|n| n.unwrap_or(default))
 }
+
+pub(crate) async fn admin_worker(pool: &sqlx::PgPool, config: &Config) -> sqlx::Result<bool> {
+    worker::available(pool, config).await
+}
+
+impl Config {
+    pub(crate) fn admin_disk(&self) -> Result<u64> {
+        self.store.available_bytes()
+    }
+}

@@ -99,15 +99,7 @@ async fn assign_initial_role(
             let company = company
                 .and_then(|value| value.parse::<i64>().ok())
                 .ok_or(Error::Input)?;
-            let exists = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM core.companies WHERE id=$1)",
-            )
-            .bind(company)
-            .fetch_one(&mut **tx)
-            .await?;
-            if !exists {
-                return Err(Error::Input);
-            }
+            who.company_tx(tx, "companies.access", company).await?;
             sqlx::query("INSERT INTO auth.company_roles(user_id,company_id,role) VALUES($1,$2,$3)")
                 .bind(user)
                 .bind(company)
@@ -135,29 +127,13 @@ async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<
     let mut tx = crate::auth::transaction::begin(&service.pool).await?;
     admin_guard(&mut tx).await?;
     who.guard(&mut tx, input.user).await?;
-    who.global_tx(&mut tx, "users.manage").await?;
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM auth.sessions
-         WHERE id=$1 AND user_id=$2 AND created_at>clock_timestamp()-interval '15 minutes'
-           AND idle_until>clock_timestamp() AND absolute_until>clock_timestamp())",
-    )
-    .bind(who.session_id)
-    .bind(who.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !allowed {
-        return Err(Error::Denied);
-    }
+    require_recent_admin(&mut tx, who).await?;
     let company = match input.action.as_str() {
         "grant_company" | "remove_company" => {
             let requested = input.company.ok_or(Error::Input)?;
-            Some(
-                sqlx::query_scalar("SELECT id FROM core.companies WHERE id=$1")
-                    .bind(requested)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or(Error::Input)?,
-            )
+            who.company_tx(&mut tx, "companies.access", requested)
+                .await?;
+            Some(requested)
         }
         _ => None,
     };
@@ -296,6 +272,23 @@ async fn update_user(
     Ok(None)
 }
 
+async fn require_recent_admin(tx: &mut Transaction<'_, Postgres>, who: &Principal) -> Result<()> {
+    who.global_tx(tx, "users.manage").await?;
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM auth.sessions
+         WHERE id=$1 AND user_id=$2 AND created_at>clock_timestamp()-interval '15 minutes'
+           AND idle_until>clock_timestamp() AND absolute_until>clock_timestamp())",
+    )
+    .bind(who.session_id)
+    .bind(who.user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !allowed {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 async fn admin_guard(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(18745,1)")
         .execute(&mut **tx)
@@ -412,4 +405,93 @@ pub async fn provision(pool: PgPool, mode: &str, login: &str) -> Result<String> 
     .await?;
     tx.commit().await?;
     Ok(token)
+}
+
+#[derive(Deserialize)]
+pub(super) struct BulkCompanies {
+    csrf: String,
+    company: i64,
+    users: String,
+    role: String,
+    operation: String,
+}
+
+pub(super) async fn bulk_companies(
+    State(service): State<Service>,
+    Extension(who): Extension<Principal>,
+    Form(input): Form<BulkCompanies>,
+) -> Result<Response> {
+    crate::auth::session::require_form_csrf(&input.csrf, &who)?;
+    if input.users.len() > 2580 || !matches!(input.role.as_str(), "operator" | "viewer") {
+        return Err(Error::Input);
+    }
+    let names: std::collections::BTreeSet<_> = input
+        .users
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|name| normalized(name).ok_or(Error::Input))
+        .collect::<Result<_>>()?;
+    if names.is_empty() || names.len() > 20 {
+        return Err(Error::Input);
+    }
+    let (insert, action) = match input.operation.as_str() {
+        "grant" => (true, "grant_company"),
+        "remove" => (false, "remove_company"),
+        _ => return Err(Error::Input),
+    };
+    let mut tx = crate::auth::transaction::begin(&service.pool).await?;
+    admin_guard(&mut tx).await?;
+    let users: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM auth.users WHERE login=ANY($1)")
+        .bind(names.iter().cloned().collect::<Vec<_>>())
+        .fetch_all(&mut *tx)
+        .await?;
+    if users.len() != names.len() {
+        return Err(Error::Input);
+    }
+    let mut subjects = users.clone();
+    subjects.push(who.user_id);
+    crate::auth::transaction::lock_subjects(&mut tx, &subjects).await?;
+    require_recent_admin(&mut tx, &who).await?;
+    who.company_tx(&mut tx, "companies.access", input.company)
+        .await?;
+    if insert
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM auth.users WHERE id=ANY($1) AND disabled_at IS NOT NULL)",
+        )
+        .bind(&users)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(Error::Conflict);
+    }
+    let sql = if insert {
+        "INSERT INTO auth.company_roles(user_id,company_id,role) SELECT unnest($1::uuid[]),$2,$3 ON CONFLICT DO NOTHING RETURNING user_id"
+    } else {
+        "DELETE FROM auth.company_roles WHERE user_id=ANY($1) AND company_id=$2 AND role=$3 RETURNING user_id"
+    };
+    let changed: Vec<Uuid> = sqlx::query_scalar(sql)
+        .bind(users)
+        .bind(input.company)
+        .bind(input.role)
+        .fetch_all(&mut *tx)
+        .await?;
+    for user in changed {
+        audit_change(
+            &mut tx,
+            &who,
+            action,
+            "user",
+            Some(user.to_string()),
+            Some(input.company),
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Redirect::to(&format!(
+        "/administracao/empresas?company={}",
+        input.company
+    ))
+    .into_response())
 }
