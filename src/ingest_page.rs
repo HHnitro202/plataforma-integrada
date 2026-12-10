@@ -845,7 +845,7 @@ pub(crate) fn error_label(code: &str) -> &'static str {
         "storage_quota" => "A cota de armazenamento foi atingida.",
         "storage_unavailable" => "O armazenamento de importações está indisponível. Avise o suporte antes de enviar arquivos.",
         "storage_or_read_error" => "Não foi possível ler ou gravar o arquivo. Tente novamente ou avise o suporte.",
-        "processor_unavailable" => "O processamento está temporariamente indisponível. Os lotes enviados permanecem na fila.",
+        "processor_unavailable" => "O processador de importações está offline. Os lotes continuam na fila até ele voltar. Peça à administração para verificar a saúde do sistema.",
         "busy" => "Há envios em andamento. Tente novamente em instantes.",
         "upload_timeout" | "upload_interrupted" => "O envio foi interrompido.",
         "interrupted" => "O processamento foi interrompido.",

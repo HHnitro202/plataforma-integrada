@@ -249,7 +249,7 @@ pub(super) async fn health(
         body.push_str("<p>Verificações de infraestrutura indisponíveis.</p>");
     }
     body.push_str(r#"<p><a href="/administracao/processamentos">Consultar fila visível</a> · <a href="/administracao/diagnostico">Abrir diagnóstico</a></p>"#);
-    Ok(render(Section::Health, "Saúde do sistema", &body))
+    Ok(render(&service, &who, Section::Health, "Saúde do sistema", &body).await)
 }
 
 pub(super) async fn diagnostics(
@@ -268,7 +268,7 @@ pub(super) async fn diagnostics(
     } else {
         body.push_str("<p>Resumo indisponível.</p>");
     }
-    Ok(render(Section::Diagnostics, "Diagnóstico", &body))
+    Ok(render(&service, &who, Section::Diagnostics, "Diagnóstico", &body).await)
 }
 
 pub(super) async fn settings(
@@ -281,7 +281,7 @@ pub(super) async fn settings(
         .as_ref()
         .map_or("Desconhecido", |runtime| runtime.0.mode());
     let body=format!("<p>Os valores abaixo vêm da configuração do serviço. Alterações de implantação exigem reinício.</p><dl class=\"admin-key-values\"><dt>Transporte</dt><dd>{mode}</dd><dt>Prazo de inatividade da sessão</dt><dd>{} min</dd><dt>Prazo máximo da sessão</dt><dd>{} min</dd><dt>Credenciais, chaves e armazenamento</dt><dd>Gerenciados no servidor</dd></dl><p>Ajustes de usuários e permissões ficam nas respectivas seções administrativas.</p>",service.idle/60,service.absolute/60);
-    Ok(render(Section::Settings, "Configurações", &body))
+    Ok(render(&service, &who, Section::Settings, "Configurações", &body).await)
 }
 
 pub(super) async fn help(
@@ -290,8 +290,11 @@ pub(super) async fn help(
 ) -> Result<Html<String>> {
     who.global(&service.pool, "users.manage").await?;
     Ok(render(
+        &service,
+        &who,
         Section::Help,
         "Ajuda administrativa",
         include_str!("admin_help.html"),
-    ))
+    )
+    .await)
 }

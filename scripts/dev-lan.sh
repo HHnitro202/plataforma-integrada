@@ -33,8 +33,45 @@ export LEPTOS_ENV=DEV
 export LEPTOS_SITE_ADDR="127.0.0.1:$port" LEPTOS_RELOAD_PORT="$reload_port"
 printf '%s\n' "Development URL: $PLATFORM_AUTH_ORIGIN"
 
+run_watch() {
+    export PLATFORM_SHUTDOWN_SECONDS=${PLATFORM_SHUTDOWN_SECONDS:-15}
+    [[ $PLATFORM_SHUTDOWN_SECONDS =~ ^[1-9][0-9]{0,2}$ ]] &&
+        ((PLATFORM_SHUTDOWN_SECONDS <= 120)) ||
+        { echo 'Use a shutdown deadline between 1 and 120 seconds.' >&2; exit 1; }
+
+    # Keep watcher, build children, and server in their own session so any
+    # process groups created by cargo-leptos remain under the same deadline.
+    set +m
+    setsid cargo leptos watch --graceful-shutdown-timeout-secs "$((PLATFORM_SHUTDOWN_SECONDS + 1))" &
+    local watcher=$!
+
+    stop_watch() {
+        trap '' INT TERM
+        pkill -TERM -s "$watcher" 2>/dev/null || kill -TERM "$watcher" 2>/dev/null || true
+        local deadline=$((SECONDS + PLATFORM_SHUTDOWN_SECONDS + 2))
+        while pgrep -s "$watcher" >/dev/null && ((SECONDS < deadline)); do
+            sleep 0.1
+        done
+        if pgrep -s "$watcher" >/dev/null; then
+            echo 'Development watcher reached its shutdown deadline; stopping the remaining processes.'
+            pkill -KILL -s "$watcher" 2>/dev/null || true
+        fi
+        wait "$watcher" 2>/dev/null || true
+    }
+
+    trap 'stop_watch; exit 0' INT TERM
+    local result=0
+    wait "$watcher" || result=$?
+    if pgrep -s "$watcher" >/dev/null; then
+        stop_watch
+    fi
+    trap - INT TERM
+    return "$result"
+}
+
 if [[ $PLATFORM_TRANSPORT == http ]]; then
-    exec cargo leptos watch
+    run_watch
+    exit
 fi
 if [[ $host =~ ^[0-9.]+$ ]]; then
     san="IP:$host"
@@ -85,4 +122,4 @@ mkdir -p -m 700 -- "$pki"
 
 export PLATFORM_TLS_CERT="$pki/server.crt" PLATFORM_TLS_KEY="$pki/server.key"
 printf '%s\n' "Windows trust certificate: $pki/ca.crt"
-exec cargo leptos watch
+run_watch

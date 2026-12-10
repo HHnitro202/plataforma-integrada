@@ -14,7 +14,7 @@ const cookies = secure ?
   {session:'platform-dev-session', csrf:'platform-dev-csrf', entry:'platform-dev-entry'};
 const database = process.env.IDENTITY_TEST_DATABASE || 'identity_test';
 const pgPort = process.env.IDENTITY_TEST_PG_PORT || '55489';
-assert.match(database, /^identity_(?:test|http|https|proxy|admin_panel_test|console_test|console_tls_test|console_navigation_test)$/);
+assert.match(database, /^identity_(?:test|http|https|proxy|admin_panel_test|console_test|console_tls_test|console_navigation_test|console_account_test|console_password_test|console_shutdown_test|console_upgrade_test)$/);
 assert.match(pgPort, /^\d{1,5}$/);
 const debuggerUrl = process.env.IDENTITY_TEST_CDP;
 const bootstrap = process.env.IDENTITY_TEST_ENROLLMENT;
@@ -25,7 +25,7 @@ function db(sql) {
     '-Atq', '-v', 'ON_ERROR_STOP=1', '-c', sql], { encoding: 'utf8' }).trim();
 }
 assert.match(debuggerUrl, /^http:\/\/127\.0\.0\.1:[0-9]+$/);
-assert.match(bootstrap, /^[0-9a-f]{64}$/);
+if (process.env.IDENTITY_TEST_EXISTING_ADMIN !== '1') assert.match(bootstrap, /^[0-9a-f]{64}$/);
 
 const endpoint = await (await fetch(debuggerUrl + '/json/version')).json();
 const socket = new WebSocket(endpoint.webSocketDebuggerUrl);
@@ -113,7 +113,7 @@ const secretFrom = (response) => response.text.match(/<output>([0-9a-f]{64})<\/o
 const first = await browser();
 const second = await browser();
 const password = 'Fictional browser passphrase';
-const changed = 'Different fictional password';
+const changed = 'F1ct!0n8';
 async function formToken(page, path) {
   await page.visit(path);
   return page.evalPage('document.querySelector("[name=csrf]").value');
@@ -132,6 +132,22 @@ async function idFor(login) {
   return first.evalPage(`[...document.querySelectorAll('details')].find(el => el.querySelector('summary').textContent.startsWith(${JSON.stringify(login + ' ·')})).querySelector('input[name=user]').value`);
 }
 try {
+  if (process.env.IDENTITY_TEST_EXISTING_ADMIN === '1') {
+    assert.equal((await login(first, 'alpha.admin', password)).url, '/');
+    await first.visit('/');
+    assert.equal(await first.evalPage(`document.querySelectorAll('.platform-account a[href="/administracao"]').length`), 1);
+    const consolePage = await first.get('/administracao');
+    assert.equal(consolePage.status, 200);
+    assert.match(consolePage.text, /Contas cadastradas/);
+    assert.equal((await first.get('/administracao/usuarios')).status, 200);
+    await second.visit('/entrar');
+    assert.equal((await second.get('/administracao')).url, '/entrar');
+    console.log('Existing administrator signed in with the original password after migration 0017');
+    await first.close();
+    await second.close();
+    socket.close();
+    process.exit(0);
+  }
   await second.visit('/');
   assert.equal(await second.evalPage('location.pathname'), '/entrar');
   assert.equal((await second.get('/administracao')).url, '/entrar');
@@ -193,17 +209,20 @@ try {
     } finally { await unlink(fixture).catch(() => {}); }
   }
 
-  assert.deepEqual(JSON.parse((await first.get('/api/esocial/consulta/empresas')).text)
-    .map(company => company.id).sort(), [1, 2]);
+  assert.equal(db("SELECT count(*) FROM auth.company_roles r JOIN auth.users u ON u.id=r.user_id WHERE u.login='alpha.admin'"), '0');
+  assert.equal((await first.get('/api/esocial/consulta/empresas')).status, 403);
   assert.equal((await first.call('/api/esocial/consulta/exportar/xlsx',
-    { company_id: 1, first: '2026-01', last: '2026-01', reference_profile: true })).status, 200);
+    { company_id: 1, first: '2026-01', last: '2026-01', reference_profile: true })).status, 403);
+  assert.equal((await first.get('/administracao/')).url, '/administracao');
   assert.equal((await first.call('/api/esocial/import-jobs/batches',
     {files: [{name:'fictional.xml', bytes:32}]})).status, 403);
 
-  const consoleLink = 'a[href="/administracao"]';
+  const consoleLink = '.platform-account a[href="/administracao"]';
   const linkScript = 'document.querySelectorAll(' + JSON.stringify(consoleLink) + ')';
   await first.visit('/');
   assert.equal(await first.evalPage(linkScript + '.length'), 1);
+  assert.equal(await first.evalPage(`document.querySelectorAll('.main-sidebar a[href="/administracao"]').length`), 1);
+  assert.equal(await first.evalPage(`document.querySelector('.platform-account a[href="/conta/sessoes"]')`), null);
   await first.evalPage(linkScript + '[0].click()');
   for (let attempt = 0; attempt < 50; attempt++) {
     if (await first.evalPage('location.pathname') === '/administracao') break;
@@ -228,7 +247,8 @@ try {
   assert.equal((await login(second, 'beta.office', password)).url, '/');
   const beta = await idFor('beta.office');
   await second.visit('/');
-  assert.equal(await second.evalPage(linkScript + '.length'), 0);
+  assert.equal(await second.evalPage(`document.querySelectorAll('a[href="/administracao"]').length`), 0);
+  assert.equal(await second.evalPage(`document.querySelector('.platform-account a[href="/conta/sessoes"]').textContent`), 'Minha conta');
   assert.equal((await second.get('/administracao')).status, 403);
   assert.equal(JSON.parse((await second.post('/api/platform-status', {})).text).can_open_admin_console, false);
   assert.equal((await second.get('/administracao/usuarios')).status, 403);
@@ -253,10 +273,14 @@ try {
   if (process.env.IDENTITY_TEST_ADMIN_CONSOLE === '1') {
     db("DELETE FROM auth.role_permissions WHERE role='administrator' AND permission='audit.read'");
     try {
-      assert.equal((await first.get('/administracao')).status, 403);
-      assert.equal(JSON.parse((await first.post('/api/platform-status', {})).text).can_open_admin_console, false);
-      const deniedHome = await first.get('/');
-      assert.doesNotMatch(deniedHome.text, /href="\/administracao"/);
+      const partialOverview = await first.get('/administracao');
+      assert.equal(partialOverview.status, 200);
+      assert.match(partialOverview.text, /Contas cadastradas/);
+      assert.doesNotMatch(partialOverview.text, /href="\/administracao\/auditoria"/);
+      assert.equal((await first.get('/administracao/auditoria')).status, 403);
+      assert.equal(JSON.parse((await first.post('/api/admin-console-access', {})).text), true);
+      const partialUsers = await first.get('/administracao/usuarios');
+      assert.doesNotMatch(partialUsers.text, /href="\/administracao\/auditoria"/);
     } finally {
       db("INSERT INTO auth.role_permissions(role,permission) VALUES('administrator','audit.read')");
     }
@@ -264,10 +288,20 @@ try {
       const authorized = await first.get('/administracao' + path);
       assert.equal(authorized.status, 200, path + ': ' + authorized.text.slice(0,180));
       assert.ok(authorized.text.includes(heading), path + ': ' + heading);
+      assert.match(authorized.text, /class="auth-page admin-console"/);
+      assert.doesNotMatch(authorized.text, /<nav aria-label="Conta"/);
       assert.equal(authorized.cache, 'no-store');
       assert.equal((await second.get('/administracao' + path)).status, 403);
     }
     assert.equal((await first.get('/administracao/usuarios?q=unknown.example')).text.includes('Nenhuma conta encontrada'), true);
+    db('REVOKE SELECT ON jobs.queue FROM platform_app');
+    try {
+      const partial = await first.get('/administracao');
+      assert.equal(partial.status, 200);
+      assert.match(partial.text, /histórico de processamentos está temporariamente indisponível/);
+    } finally {
+      db('GRANT SELECT ON jobs.queue TO platform_app');
+    }
     const health = await first.get('/administracao/saude');
     assert.doesNotMatch(health.text, /postgresql:\/\/|DATABASE_URL|ESOCIAL_STORAGE_DIR/);
     assert.match(health.text, /Processador eSocial<\/th><td>Indisponível/);
@@ -342,6 +376,15 @@ try {
       process.exit(0);
     }
   }
+  const assignedAdmin = await idFor('alpha.admin');
+  for (const company of [1, 2]) {
+    assert.equal((await act({ action: 'grant_company', user: assignedAdmin, company, role: 'operator' })).status, 200);
+  }
+  assert.equal((await first.get('/administracao')).status, 200);
+  assert.deepEqual(JSON.parse((await first.get('/api/esocial/consulta/empresas')).text)
+    .map(company => company.id).sort(), [1, 2]);
+  assert.equal((await first.call('/api/esocial/consulta/exportar/xlsx',
+    { company_id: 1, first: '2026-01', last: '2026-01', reference_profile: true })).status, 200);
   const options = await second.get('/api/esocial/consulta/empresas');
   assert.equal(options.cache, 'no-store');
   assert.deepEqual(JSON.parse(options.text).map(company => company.id), [2]);
@@ -353,6 +396,7 @@ try {
   assert.equal((await second.call('/api/registry/companies', { id: 1, legal_name: 'Spoof' })).status, 403);
   assert.equal((await second.call('/api/esocial/consulta/exportar/xlsx', { company_id: 2 })).status, 403);
   assert.equal((await act({ action: 'grant_company', user: beta, company: 2, role: 'operator' })).status, 200);
+  assert.equal((await second.get('/administracao')).status, 403);
   assert.equal((await second.call('/api/registry/companies', { id: 1, legal_name: 'Forged name' })).status, 403);
   db("INSERT INTO core.company_identifiers VALUES ('1','12340000',1); INSERT INTO core.establishments(company_id,kind,number) VALUES (1,'1','12340000000190')");
   const restrictedCompany = '/api/registry/companies';
@@ -428,17 +472,23 @@ try {
   db("UPDATE auth.sessions s SET idle_until=clock_timestamp()-interval '1 second' FROM auth.users u WHERE s.user_id=u.id AND u.login='beta.office'");
   assert.equal((await second.get('/api/esocial/consulta/empresas')).status, 401);
   assert.equal((await login(second, 'beta.office', password)).url, '/');
+  await second.visit('/conta/senha');
+  assert.equal(await second.evalPage('document.querySelector("input[name=password]").minLength'), 8);
+  assert.equal((await second.post('/conta/senha', { current: password, password: changed.slice(0, 7) })).status, 400);
   assert.equal((await second.post('/conta/senha', { current: password, password: changed })).url, '/conta/sessoes');
   assert.equal((await second.post('/sair', {})).url, '/entrar');
   assert.equal((await second.get('/api/esocial/consulta/empresas')).status, 401);
   const reset = secretFrom(await act({ action: 'reset', user: beta }));
   assert.ok(reset);
-  assert.equal((await redeem(second, reset, password)).url, '/entrar');
-  assert.equal((await redeem(second, reset, changed)).status, 401);
-  assert.equal((await login(second, 'beta.office', password)).url, '/');
+  await second.visit('/ativar-conta');
+  assert.equal(await second.evalPage('document.querySelector("input[name=password]").minLength'), 8);
+  assert.equal((await redeem(second, reset, changed.slice(0, 7))).status, 400);
+  assert.equal((await redeem(second, reset, changed)).url, '/entrar');
+  assert.equal((await redeem(second, reset, password)).status, 401);
+  assert.equal((await login(second, 'beta.office', changed)).url, '/');
   assert.equal((await act({ action: 'disable', user: beta })).status, 200);
   assert.equal((await second.get('/api/esocial/consulta/empresas')).status, 401);
-  assert.equal((await login(second, 'beta.office', password)).status, 401);
+  assert.equal((await login(second, 'beta.office', changed)).status, 401);
 
   const alpha = await idFor('alpha.admin');
   assert.equal((await act({ action: 'remove_global', user: alpha, role: 'administrator' })).status, 409);
@@ -462,6 +512,12 @@ try {
     for (const company of [1, 2]) {
       assert.equal((await act({ action: 'grant_company', user, company, role: 'operator' })).status, 200);
     }
+  }
+  if (process.env.IDENTITY_TEST_ADMIN_CONSOLE === '1') {
+    const history = await first.get('/api/esocial/import-jobs');
+    assert.equal(history.status, 200);
+    assert.equal(JSON.parse(history.text).issue, 'processor_unavailable');
+    assert.equal(JSON.parse(history.text).enabled, true);
   }
   const batch = await first.call('/api/esocial/import-jobs/batches', { files: [{ name: 'fictional.xml', bytes: 32 }] });
   assert.equal(batch.status, 201);
@@ -524,6 +580,7 @@ try {
   assert.doesNotMatch((await first.get('/administracao/auditoria')).text, /fixture_unclassified/);
   assert.equal((await act({action:'remove_company', user:alpha, role:'operator', company:2})).status, 200);
   assert.match((await first.get('/administracao/auditoria')).text, /fixture_multicompany/);
+  assert.equal((await first.call('/api/esocial/consulta/competencias', {company_id:2})).status, 403);
   assert.equal((await act({action:'grant_company', user:alpha, role:'operator', company:2})).status, 200);
 
   const demotions = await Promise.all([
@@ -692,6 +749,21 @@ try {
     assert.equal((await first.call(companyPath, {id:1, legal_name:'Fixture rejected by session revocation'})).status, 401);
   } finally { business.close(); revoke.close(); }
   console.log('Bounded lock waits, cancellation cleanup, deadlock rollback and both HTTP authorization orderings passed');
+  if (process.env.IDENTITY_TEST_SIGNAL_PID) {
+    const pid = Number(process.env.IDENTITY_TEST_SIGNAL_PID);
+    assert.ok(Number.isSafeInteger(pid) && pid > 1);
+    await second.visit('/');
+    process.kill(pid, 'SIGINT');
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try { process.kill(pid, 0); } catch (error) {
+        if (error.code === 'ESRCH') break;
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.throws(() => process.kill(pid, 0), {code:'ESRCH'});
+    console.log('SIGINT stopped the server while two Chromium contexts were open');
+  }
   console.log(url.protocol.toUpperCase().slice(0, -1) + ' Chromium authentication, rotation, scope, CSRF, revocation, disabling, reset, throttle, session expiry, audit rollback and concurrent demotion passed in two browser contexts');
 } finally {
   await first.close();

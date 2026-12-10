@@ -1,6 +1,21 @@
 #[cfg(feature = "ssr")]
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+#[path = "runtime/shutdown.rs"]
+mod shutdown;
+
+#[cfg(feature = "ssr")]
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(start());
+    // Tokio cannot cancel a running blocking syscall. The supervisor has
+    // already afforded services their drain deadline before process exit.
+    runtime.shutdown_background();
+    result
+}
+
+#[cfg(feature = "ssr")]
+async fn start() -> anyhow::Result<()> {
     use anyhow::Context;
     use axum::{http::StatusCode, middleware, routing::get, Router};
     use leptos::prelude::*;
@@ -47,7 +62,10 @@ async fn main() -> anyhow::Result<()> {
         },
         Some("--worker") if args.len() == 1 || (args.len() == 2 && args[1] == "--once") => {
             let config = ingest_jobs::Config::from_env(None)?;
-            return ingest_jobs::run(db::worker_connection().await?, config, args.len() == 2).await;
+            let pool = db::worker_connection().await?;
+            let shutdown = shutdown::Shutdown::install()?;
+            let worker = ingest_jobs::run_until(pool.clone(), config, args.len() == 2, shutdown.receiver());
+            return shutdown.supervise(worker, None, pool).await;
         },
         Some("--dev") if args.len() == 1 => explicit_dev = true,
         None => {},
@@ -65,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
     )?;
     let tls = network.tls_config().await?;
     let addr = network.addr;
+    let shutdown = shutdown::Shutdown::install()?;
     db::install(db::connect_lazy()?)?;
     let ingestion = match ingest_jobs::Config::load(Some(options.site_root.as_ref()), mode) {
         Ok(config) => Some(config),
@@ -79,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     let mut app = Router::new();
     if let Some(reload_addr) = network.reload_addr {
         options.reload_external_port = Some(u32::from(network.external_port));
-        app = app.merge(auth::reload_route(reload_addr));
+        app = app.merge(auth::reload_route(reload_addr, shutdown.receiver()));
     }
     let app = app
         .merge(auth::routes(access.clone()))
@@ -109,15 +128,26 @@ async fn main() -> anyhow::Result<()> {
         )))
         .layer(middleware::from_fn_with_state(access, auth::protect))
         .with_state(options);
+    let web_stop = shutdown.receiver();
+    let drain_limit = shutdown.limit();
     let web = async {
         if let Some(tls) = tls {
             let listener =
                 std::net::TcpListener::bind(addr).context("Cannot bind HTTPS listener")?;
             listener.set_nonblocking(true)?;
             println!("Bootstrap listening on https://{addr}");
-            axum_server::tls_rustls::from_tcp_rustls(listener, tls)?
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-                .await?;
+            let handle = axum_server::Handle::new();
+            let server = axum_server::tls_rustls::from_tcp_rustls(listener, tls)?
+                .handle(handle.clone())
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => result?,
+                _ = shutdown::requested(web_stop) => {
+                    handle.graceful_shutdown(Some(drain_limit));
+                    server.await?;
+                }
+            }
         } else {
             if network.mode == auth::TransportMode::Http {
                 eprintln!("WARNING: Direct HTTP sends credentials and session traffic without encryption. Use only on an isolated development or test network.");
@@ -128,42 +158,37 @@ async fn main() -> anyhow::Result<()> {
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .with_graceful_shutdown(shutdown::requested(web_stop))
             .await?;
         }
         Ok::<(), anyhow::Error>(())
     };
-    tokio::pin!(web);
-    if let (true, Some(ingestion)) = (mode.run_worker, ingestion) {
-        let processor = async {
-            match db::optional_worker_connection().await {
-                Ok(Some(worker_pool)) => {
+    let processor = if let (true, Some(ingestion)) = (mode.run_worker, ingestion) {
+        let stop = shutdown.receiver();
+        Some(tokio::spawn(async move {
+            let connected = tokio::select! {
+                _ = shutdown::requested(stop.clone()) => return,
+                connected = db::optional_worker_connection() => connected,
+            };
+            match connected {
+                Ok(Some(pool)) => {
                     println!("Starting eSocial import processor with the development web server");
-                    Some(ingest_jobs::run(worker_pool, ingestion, false).await)
+                    let result = ingest_jobs::run_until(pool.clone(), ingestion, false, stop).await;
+                    pool.close().await;
+                    if let Err(error) = result {
+                        eprintln!("The development import processor failed: {error:#}");
+                    }
                 }
                 Ok(None) => {
                     println!("eSocial import processor is unavailable: configure a dedicated worker database login to enable background processing.");
-                    None
                 }
-                Err(error) => {
-                    eprintln!("eSocial import processor unavailable: {error}");
-                    None
-                }
+                Err(error) => eprintln!("eSocial import processor unavailable: {error}"),
             }
-        };
-        tokio::select! {
-            result = &mut web => return result,
-            result = processor => {
-                if let Some(result) = result {
-                    match result {
-                        Ok(()) => eprintln!("The development import processor stopped. Web access remains available."),
-                        Err(error) => eprintln!("The development import processor failed: {error:#}"),
-                    }
-                }
-            }
-        }
-    }
-    web.await?;
-    Ok(())
+        }))
+    } else {
+        None
+    };
+    shutdown.supervise(web, processor, pool).await
 }
 
 #[cfg(feature = "ssr")]

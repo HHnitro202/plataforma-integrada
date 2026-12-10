@@ -228,7 +228,7 @@ pub(super) async fn jobs(
         page,
         rows.len() > PAGE_SIZE as usize,
     ));
-    Ok(render(Section::Jobs, "Processamentos", &body))
+    Ok(render(&service, &who, Section::Jobs, "Processamentos", &body).await)
 }
 
 pub(super) fn option(body: &mut String, value: &str, label: &str, selected: bool) {

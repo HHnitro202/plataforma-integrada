@@ -11,7 +11,7 @@ mod worker;
 pub use http::routes;
 pub(crate) use reconcile_store::lock as lock_publication;
 pub use report::check as check_bulk_payroll;
-pub use worker::run;
+pub use worker::{run, run_until};
 
 use anyhow::{ensure, Context, Result};
 use module_esocial::ingestion::SCRATCH_BYTES_PER_WORKER;

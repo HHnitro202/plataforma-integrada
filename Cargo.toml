@@ -72,6 +72,7 @@ style-file = "style/main.css"
 assets-dir = "public"
 site-addr = "127.0.0.1:8080"
 reload-port = 8081
+graceful-shutdown-timeout-secs = 125
 browserquery = "defaults"
 bin-features = ["ssr"]
 bin-default-features = false

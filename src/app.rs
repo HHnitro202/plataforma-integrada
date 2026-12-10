@@ -34,6 +34,17 @@ pub async fn platform_status() -> Result<DashboardStatus, ServerFnError> {
     })
 }
 
+#[server(endpoint = "admin-console-access")]
+pub async fn admin_console_access() -> Result<bool, ServerFnError> {
+    let who = use_context::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<crate::auth::Principal>().cloned())
+        .ok_or_else(|| ServerFnError::new("Sessão encerrada"))?;
+    let db = crate::db::pool().map_err(|_| ServerFnError::new("Banco de dados indisponível"))?;
+    who.can_open_admin_console(db)
+        .await
+        .map_err(|_| ServerFnError::new("Banco de dados indisponível"))
+}
+
 pub fn shell(options: LeptosOptions) -> impl IntoView {
     view! {
         <!DOCTYPE html>
@@ -78,6 +89,7 @@ pub fn App() -> impl IntoView {
 #[component]
 fn PlatformLayout() -> impl IntoView {
     let pathname = use_location().pathname;
+    let admin_access = Resource::new(|| (), |_| admin_console_access());
     let esocial_area = move || pathname.with(|path| path.starts_with("/esocial/"));
     let worker_area = move || pathname.with(|path| path.starts_with("/departamento-pessoal/"));
     view! {
@@ -94,6 +106,11 @@ fn PlatformLayout() -> impl IntoView {
                     <A href="/esocial/importar" attr:class=move || {
                         if esocial_area() { "nav payroll-link active" } else { "nav payroll-link" }
                     }>"eSocial"</A>
+                    <Suspense fallback=|| ()>
+                        {move || matches!(admin_access.get(), Some(Ok(true))).then(|| view! {
+                            <a href="/administracao" class="nav" rel="external">"Administração"</a>
+                        })}
+                    </Suspense>
                 </nav>
                 <div class="version">"Versão " {platform_core::VERSION}</div>
             </aside>
@@ -113,7 +130,16 @@ fn PlatformLayout() -> impl IntoView {
                     }}</span>
                     <span class="tag">"Ambiente de desenvolvimento"</span>
                     <nav class="platform-account" aria-label="Conta">
-                        <a href="/conta/sessoes" rel="external">"Minha conta"</a>
+                        <Suspense fallback=|| ()>
+                            {move || admin_access.get().map(|access| {
+                                let (href, label) = if matches!(access, Ok(true)) {
+                                    ("/administracao", "Administração")
+                                } else {
+                                    ("/conta/sessoes", "Minha conta")
+                                };
+                                view! { <a href=href rel="external">{label}</a> }
+                            })}
+                        </Suspense>
                         <a href="/ajuda" rel="external">"Ajuda"</a>
                     </nav>
                 </header>
@@ -144,19 +170,7 @@ fn Dashboard() -> impl IntoView {
     let status = Resource::new(move || refresh.get(), |_| platform_status());
     view! {
         <section class="content">
-            <div class="section-head">
-                <h1>"Visão geral"</h1>
-                <Suspense fallback=|| ()>
-                    {move || {
-                        status.get()
-                            .and_then(Result::ok)
-                            .filter(|status| status.can_open_admin_console)
-                            .map(|_| view! {
-                                <a class="primary" href="/administracao" rel="external">"Administração"</a>
-                            })
-                    }}
-                </Suspense>
-            </div>
+            <h1>"Visão geral"</h1>
             <p class="lead">"Consulte os cadastros, as importações e os resultados do escritório."</p>
             <section aria-labelledby="dashboard-operation">
                 <div class="section-head">

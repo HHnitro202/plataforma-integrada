@@ -41,7 +41,17 @@ pub(super) async fn available(pool: &PgPool, config: &Config) -> sqlx::Result<bo
     .await
 }
 
-pub async fn run(pool: PgPool, mut config: Config, once: bool) -> Result<()> {
+pub async fn run(pool: PgPool, config: Config, once: bool) -> Result<()> {
+    let (_keep_running, stop) = watch::channel(false);
+    run_until(pool, config, once, stop).await
+}
+
+pub async fn run_until(
+    pool: PgPool,
+    mut config: Config,
+    once: bool,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
     config.worker_scratch = Some(
         config
             .store
@@ -52,38 +62,32 @@ pub async fn run(pool: PgPool, mut config: Config, once: bool) -> Result<()> {
         conn.close_on_drop();
         for slot in 1..=config.concurrency {
             if claim_slot(&mut conn, slot).await? {
-                process_next(&mut conn, &config).await?;
+                process_next(&mut conn, &config, &stop).await?;
                 return Ok(());
             }
         }
         anyhow::bail!("All eSocial worker slots are occupied");
     }
-    let (stop, wait) = watch::channel(false);
+    let mut wait = stop.clone();
     let mut tasks = tokio::task::JoinSet::new();
     for slot in 1..=config.concurrency {
         tasks.spawn(slot_loop(pool.clone(), config.clone(), slot, wait.clone()));
     }
 
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
-            _=tokio::signal::ctrl_c()=> break,
-            _=async {
-                #[cfg(unix)] { terminate.recv().await; }
-                #[cfg(not(unix))] { std::future::pending::<()>().await; }
-            }=>break,
-            _=ticker.tick()=> {
+            biased;
+            _ = async { let _ = wait.wait_for(|requested| *requested).await; } => break,
+            _ = ticker.tick() => {
                 match crate::db::probe(&pool).await {
-                    Ok(Some(id))=>println!("Completed probe job {id}"),
-                    Ok(None)=>{},
-                    Err(_)=>eprintln!("Worker query failed; retrying"),
+                    Ok(Some(id)) => println!("Completed probe job {id}"),
+                    Ok(None) => {},
+                    Err(_) => eprintln!("Worker query failed; retrying"),
                 }
             }
         }
     }
-    let _ = stop.send(true);
     while let Some(result) = tasks.join_next().await {
         result?;
     }
@@ -158,15 +162,22 @@ async fn serve_slot(
             }
             last_cleanup = Some(Instant::now());
         }
-        if !process_next(&mut conn, config).await? && wait_or_stop(stop).await {
+        if !process_next(&mut conn, config, stop).await? && wait_or_stop(stop).await {
             return Ok(());
         }
     }
 }
 
-async fn process_next(conn: &mut PgConnection, config: &Config) -> Result<bool> {
+async fn process_next(
+    conn: &mut PgConnection,
+    config: &Config,
+    stop: &watch::Receiver<bool>,
+) -> Result<bool> {
     let allow_directory = config.local_snapshots.available_permits() != 0;
     for (candidate, needs_source) in db::candidates(conn, allow_directory).await? {
+        if *stop.borrow() {
+            return Ok(false);
+        }
         // A busy source directory must leave other directory jobs queued and
         // allow uploads with retained bytes to reach a free slot.
         let permit = if needs_source {
@@ -185,6 +196,13 @@ async fn process_next(conn: &mut PgConnection, config: &Config) -> Result<bool> 
             .await?;
         if !locked {
             continue;
+        }
+        if *stop.borrow() {
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(-candidate)
+                .execute(&mut *conn)
+                .await?;
+            return Ok(false);
         }
         let job = db::claim(conn, candidate).await?;
         if let Some(job) = job {

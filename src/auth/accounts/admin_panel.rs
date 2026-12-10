@@ -32,9 +32,40 @@ pub(super) enum Section {
     Help,
 }
 
-pub(super) fn render(section: Section, title: &str, body: &str) -> Html<String> {
+pub(super) async fn render(
+    service: &Service,
+    who: &Principal,
+    section: Section,
+    title: &str,
+    body: &str,
+) -> Html<String> {
+    let (console, audit) = tokio::join!(
+        bounded_read(who.can_open_admin_console(&service.pool)),
+        bounded_read(who.has_global(&service.pool, "audit.read")),
+    );
+    render_navigation(
+        section,
+        title,
+        body,
+        console.unwrap_or_default(),
+        audit.unwrap_or_default(),
+    )
+}
+
+fn render_navigation(
+    section: Section,
+    title: &str,
+    body: &str,
+    console: bool,
+    audit: bool,
+) -> Html<String> {
+    let entry = if console {
+        "/administracao"
+    } else {
+        "/administracao/auditoria"
+    };
     let mut content = format!(
-        r#"<p class="admin-crumb"><a href="/">Plataforma</a> / <a href="/administracao">Administração</a> / {title}</p><nav class="admin-nav" aria-label="Painel administrativo">"#,
+        r#"<p class="admin-crumb"><a href="/">Plataforma</a> / <a href="{entry}">Administração</a> / {title}</p><nav class="admin-nav" aria-label="Painel administrativo">"#,
     );
     for (item, href, label) in [
         (Section::Overview, "/administracao", "Visão geral"),
@@ -74,6 +105,14 @@ pub(super) fn render(section: Section, title: &str, body: &str) -> Html<String> 
         (Section::Sessions, "/administracao/sessoes", "Sessões"),
         (Section::Audit, "/administracao/auditoria", "Auditoria"),
     ] {
+        let visible = if matches!(item, Section::Audit | Section::Security) {
+            audit
+        } else {
+            console
+        };
+        if !visible {
+            continue;
+        }
         let current = if item == section {
             r#" aria-current="page""#
         } else {
@@ -82,8 +121,7 @@ pub(super) fn render(section: Section, title: &str, body: &str) -> Html<String> 
         write!(content, r#"<a href="{href}"{current}>{label}</a>"#).expect("String");
     }
     content.push_str("</nav>");
-    content.push_str(body);
-    pages::page(title, &content)
+    pages::admin_page(title, &content, body)
 }
 
 const LIVE_SESSIONS: &str = "FROM auth.sessions s JOIN auth.users u ON u.id=s.user_id
@@ -98,102 +136,179 @@ pub(super) async fn overview(
     runtime: Option<Extension<AdminRuntime>>,
 ) -> Result<Html<String>> {
     who.require_admin_console(&service.pool).await?;
-    let (active, recent, online_users): (i64, i64, i64) = sqlx::query_as(&format!(
-        "SELECT count(*),
-                count(*) FILTER (WHERE s.seen_at>clock_timestamp()-make_interval(mins=>$1)),
+    let range = admin_jobs::days(filters.days.or(Some(7)))?;
+    let (accounts, sessions, companies, jobs, audit_allowed, health) = tokio::join!(
+        bounded_read(account_metrics(&service)),
+        bounded_read(session_metrics(&service)),
+        bounded_read(who.scope(&service.pool, "companies.access")),
+        bounded_read(admin_jobs::activity(&service, &who, range)),
+        bounded_read(who.has_global(&service.pool, "audit.read")),
+        admin_system::health_card(&service, runtime.as_ref().map(|r| &r.0)),
+    );
+    let audit_allowed = audit_allowed.unwrap_or_default();
+    let mut body = String::from(r#"<dl class="admin-metrics">"#);
+    if let Some((users, disabled, activation, rotation)) = accounts {
+        for (label, value, href) in [
+            ("Contas cadastradas", users, "/administracao/usuarios"),
+            (
+                "Contas habilitadas",
+                users - disabled,
+                "/administracao/usuarios?status=enabled",
+            ),
+            (
+                "Contas desabilitadas",
+                disabled,
+                "/administracao/usuarios?status=disabled",
+            ),
+            (
+                "Aguardando ativação",
+                activation,
+                "/administracao/usuarios?status=pending",
+            ),
+            (
+                "Troca de senha pendente",
+                rotation,
+                "/administracao/usuarios?status=rotation",
+            ),
+        ] {
+            metric(&mut body, label, value, href);
+        }
+    } else {
+        unavailable(&mut body, "Contas cadastradas");
+    }
+    if let Some(scope) = &companies {
+        metric(
+            &mut body,
+            "Empresas autorizadas",
+            scope.len() as i64,
+            "/administracao/empresas",
+        );
+    } else {
+        unavailable(&mut body, "Empresas autorizadas");
+    }
+    if let Some((active, recent, online_users)) = sessions {
+        for (label, count) in [
+            ("Sessões vigentes", active),
+            ("Sessões ociosas", active - recent),
+            ("Pessoas com sessão vigente", online_users),
+        ] {
+            metric(&mut body, label, count, "/administracao/sessoes");
+        }
+    } else {
+        unavailable(&mut body, "Sessões vigentes");
+    }
+    if let Some((counts, _)) = &jobs {
+        for state in ["queued", "held", "running", "completed", "failed"] {
+            let value = counts
+                .iter()
+                .filter(|(code, _)| code == state || (state == "completed" && code == "done"))
+                .map(|(_, count)| count)
+                .sum();
+            let href = format!("/administracao/processamentos?state={state}&amp;days=90");
+            metric(&mut body, admin_jobs::job_status(state), value, &href);
+        }
+    } else {
+        unavailable(&mut body, "Processamentos");
+    }
+    body.push_str("</dl><h2>Estado operacional</h2>");
+    body.push_str(&health);
+    body.push_str(r#"<p><a href="/administracao/saude">Ver saúde do sistema</a></p><h2>Atividade</h2><form method="get" class="admin-filters">"#);
+    body.push_str(&admin_jobs::range_select(range));
+    body.push_str("<button>Atualizar período</button></form>");
+    if let Some((_, days)) = jobs {
+        if days.iter().any(|(_, submitted, _, _)| *submitted != 0) {
+            chart(
+                &mut body,
+                "Processamentos por data de envio",
+                ["Enviados", "Concluídos", "Falharam"],
+                &days,
+            );
+        } else {
+            body.push_str("<p>Nenhum processamento visível neste período.</p>");
+        }
+    } else {
+        body.push_str("<p>O histórico de processamentos está temporariamente indisponível.</p>");
+    }
+    if audit_allowed {
+        let (entries, recent) = tokio::join!(
+            bounded_read(auth_activity(&service, range)),
+            bounded_read(recent_events(
+                &service,
+                companies.as_deref().unwrap_or_default()
+            )),
+        );
+        if let Some(entries) = entries {
+            chart(
+                &mut body,
+                &format!("Entradas nos últimos {range} dias"),
+                ["Entradas", "Recusas", "Bloqueios por limite"],
+                &entries,
+            );
+        } else {
+            body.push_str("<p>A atividade de autenticação está temporariamente indisponível.</p>");
+        }
+        body.push_str("<h2>Eventos recentes</h2>");
+        match recent {
+            Some(recent) if recent.is_empty() => {
+                body.push_str("<p>Nenhum evento de auditoria visível.</p>")
+            }
+            Some(recent) => {
+                body.push_str("<ul>");
+                for (when, action, outcome) in recent {
+                    write!(
+                        body,
+                        "<li>{when} · {}</li>",
+                        pages::escape(event_label(&action, &outcome))
+                    )
+                    .unwrap();
+                }
+                body.push_str("</ul>");
+            }
+            None => {
+                body.push_str("<p>Os eventos recentes estão temporariamente indisponíveis.</p>")
+            }
+        }
+        body.push_str(r#"<p><a href="/administracao/auditoria">Abrir auditoria</a> · <a href="/administracao/seguranca">Ver indicadores de segurança</a></p>"#);
+    }
+    Ok(render_navigation(
+        Section::Overview,
+        "Painel administrativo",
+        &body,
+        true,
+        audit_allowed,
+    ))
+}
+
+fn unavailable(body: &mut String, label: &str) {
+    write!(body, "<div><dt>{label}</dt><dd>Indisponível</dd></div>").unwrap();
+}
+
+async fn bounded_read<T>(load: impl std::future::Future<Output = Result<T>>) -> Option<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), load)
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn session_metrics(service: &Service) -> Result<(i64, i64, i64)> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT count(*), count(*) FILTER (WHERE s.seen_at>clock_timestamp()-make_interval(mins=>$1)),
                 count(DISTINCT s.user_id) {LIVE_SESSIONS}"
     ))
     .bind(IDLE_MINUTES as i32)
     .fetch_one(&service.pool)
-    .await?;
-    let range = admin_jobs::days(filters.days.or(Some(7)))?;
-    let (users, disabled, awaiting_activation, rotation) = account_metrics(&service).await?;
-    let company_scope = who.scope(&service.pool, "companies.access").await?;
-    let (jobs, job_days) = admin_jobs::activity(&service, &who, range).await?;
-    let mut body = String::from(r#"<dl class="admin-metrics">"#);
-    for (label, value, href) in [
-        ("Contas cadastradas", users, "/administracao/usuarios"),
-        (
-            "Contas habilitadas",
-            users - disabled,
-            "/administracao/usuarios?status=enabled",
-        ),
-        (
-            "Contas desabilitadas",
-            disabled,
-            "/administracao/usuarios?status=disabled",
-        ),
-        (
-            "Aguardando ativação",
-            awaiting_activation,
-            "/administracao/usuarios?status=pending",
-        ),
-        (
-            "Troca de senha pendente",
-            rotation,
-            "/administracao/seguranca",
-        ),
-        (
-            "Empresas autorizadas",
-            company_scope.len() as i64,
-            "/administracao/empresas",
-        ),
-        ("Sessões vigentes", active, "/administracao/sessoes"),
-        ("Sessões ociosas", active - recent, "/administracao/sessoes"),
-        (
-            "Pessoas com sessão vigente",
-            online_users,
-            "/administracao/sessoes",
-        ),
-    ] {
-        metric(&mut body, label, value, href);
-    }
-    for state in ["queued", "held", "running", "completed", "failed"] {
-        let value = jobs
-            .iter()
-            .filter(|(code, _)| code == state || (state == "completed" && code == "done"))
-            .map(|(_, count)| count)
-            .sum();
-        let href = format!("/administracao/processamentos?state={state}&amp;days=90");
-        metric(&mut body, admin_jobs::job_status(state), value, &href);
-    }
-    body.push_str("</dl><h2>Estado operacional</h2>");
-    body.push_str(&admin_system::health_card(&service, runtime.as_ref().map(|r| &r.0)).await);
-    body.push_str(r#"<p><a href="/administracao/saude">Ver saúde do sistema</a></p><h2>Atividade</h2><form method="get" class="admin-filters">"#);
-    body.push_str(&admin_jobs::range_select(range));
-    body.push_str("<button>Atualizar período</button></form>");
-    let entries = auth_activity(&service, range).await?;
-    chart(
-        &mut body,
-        &format!("Entradas nos últimos {range} dias"),
-        ["Entradas", "Recusas", "Bloqueios por limite"],
-        &entries,
-    );
-    chart(
-        &mut body,
-        "Processamentos por data de envio",
-        ["Enviados", "Concluídos", "Falharam"],
-        &job_days,
-    );
-    let recent: Vec<(String, String, String)> = sqlx::query_as(
+    .await?)
+}
+
+async fn recent_events(service: &Service, scope: &[i64]) -> Result<Vec<(String, String, String)>> {
+    Ok(sqlx::query_as(
         "SELECT to_char(occurred_at,'DD/MM HH24:MI'),action,outcome FROM audit.events
          WHERE scope_kind='platform' OR (scope_kind='companies' AND company_scope <@ $1::bigint[])
          ORDER BY occurred_at DESC,id DESC LIMIT 5",
     )
-    .bind(company_scope)
+    .bind(scope)
     .fetch_all(&service.pool)
-    .await?;
-    body.push_str(r#"<h2>Eventos recentes</h2><ul>"#);
-    for (when, action, outcome) in recent {
-        write!(
-            body,
-            "<li>{when} · {}</li>",
-            pages::escape(event_label(&action, &outcome))
-        )
-        .unwrap();
-    }
-    body.push_str(r#"</ul><p><a href="/administracao/auditoria">Abrir auditoria</a> · <a href="/administracao/seguranca">Ver indicadores de segurança</a></p>"#);
-    Ok(render(Section::Overview, "Painel administrativo", &body))
+    .await?)
 }
 
 async fn account_metrics(service: &Service) -> Result<(i64, i64, i64, i64)> {
@@ -289,7 +404,7 @@ pub(super) async fn security(
         &auth_activity(&service, range).await?,
     );
     body.push_str(r#"<p>Bloqueios de login são contabilizados por endereço e minuto.</p><p><a href="/administracao/auditoria?security=true">Ver eventos de segurança</a> · <a href="/administracao/auditoria?action=grant_company">Ver concessões por empresa</a> · <a href="/administracao/auditoria?action=remove_company">Ver remoções por empresa</a></p>"#);
-    Ok(render(Section::Security, "Segurança", &body))
+    Ok(render(&service, &who, Section::Security, "Segurança", &body).await)
 }
 
 #[derive(Default, Deserialize)]
@@ -418,7 +533,14 @@ pub(super) async fn sessions(
         rows.len() > PAGE_SIZE as usize,
     ));
     let body = pages::protect_forms(&service, body, &headers, &who)?;
-    Ok(render(Section::Sessions, "Sessões da plataforma", &body))
+    Ok(render(
+        &service,
+        &who,
+        Section::Sessions,
+        "Sessões da plataforma",
+        &body,
+    )
+    .await)
 }
 
 fn event_label<'a>(action: &'a str, outcome: &str) -> &'a str {
@@ -531,10 +653,13 @@ pub(super) async fn audit(
     if filters.event.is_some() {
         let row = rows.first().ok_or(Error::Denied)?;
         return Ok(render(
+            &service,
+            &who,
             Section::Audit,
             "Evento de auditoria",
             &audit_detail(row),
-        ));
+        )
+        .await);
     }
     let mut body = format!(
         r#"<form method="get" class="admin-filters">{}<label>Categoria <select name="security">"#,
@@ -606,7 +731,14 @@ pub(super) async fn audit(
         filters.page(),
         rows.len() > PAGE_SIZE as usize,
     ));
-    Ok(render(Section::Audit, "Auditoria da plataforma", &body))
+    Ok(render(
+        &service,
+        &who,
+        Section::Audit,
+        "Auditoria da plataforma",
+        &body,
+    )
+    .await)
 }
 
 fn optional<T: std::str::FromStr>(raw: &str) -> Result<Option<T>> {

@@ -215,9 +215,7 @@ impl Principal {
     }
 
     pub(crate) async fn can_open_admin_console(&self, db: &PgPool) -> Result<bool> {
-        Ok(!self.must_change_password
-            && self.has_global(db, "users.manage").await?
-            && self.has_global(db, "audit.read").await?)
+        Ok(!self.must_change_password && self.has_global(db, "users.manage").await?)
     }
 
     async fn require_admin_console(&self, db: &PgPool) -> Result<()> {
@@ -323,7 +321,7 @@ impl IntoResponse for Error {
             Self::Denied => (StatusCode::FORBIDDEN, "Você não tem permissão para esta operação."),
             Self::Origin => (StatusCode::FORBIDDEN, "A solicitação não pôde ser validada. Abra a plataforma pelo endereço configurado e recarregue a página."),
             Self::Busy => (StatusCode::TOO_MANY_REQUESTS, "Muitas tentativas. Aguarde antes de tentar novamente."),
-            Self::Password => (StatusCode::BAD_REQUEST, "Use uma senha de 15 a 1024 caracteres, com até 1024 bytes."),
+            Self::Password => (StatusCode::BAD_REQUEST, "Use uma senha de 8 a 1024 caracteres, com até 1024 bytes."),
             Self::Input => (StatusCode::BAD_REQUEST, "Confira os dados informados."),
             Self::Conflict => (StatusCode::CONFLICT, "A alteração deixaria a plataforma sem administrador recuperável ou conflita com um cadastro existente."),
             Self::Database(ref error) => mutation_error(error).unwrap_or((StatusCode::SERVICE_UNAVAILABLE, "A plataforma está temporariamente indisponível.")),

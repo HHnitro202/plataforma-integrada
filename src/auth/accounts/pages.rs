@@ -1,3 +1,4 @@
+use super::super::crypto::MIN_PASSWORD_CHARS;
 use super::{session, Error, Principal, Result, Service};
 use axum::{
     extract::{Extension, Query, State},
@@ -26,8 +27,21 @@ pub fn help_link(topic: &str) -> String {
 const AUTH_STYLES: &str = include_str!("../../../style/auth.css");
 
 pub(super) fn page(title: &str, body: &str) -> Html<String> {
+    document(
+        title,
+        r#"<nav aria-label="Conta"><a href="/">Visão geral</a> · <a href="/conta/senha">Alterar senha</a> · <a href="/conta/sessoes">Sessões ativas</a> · <a href="/ajuda">Ajuda</a></nav>"#,
+        body,
+        "",
+    )
+}
+
+pub(super) fn admin_page(title: &str, navigation: &str, body: &str) -> Html<String> {
+    document(title, navigation, body, " admin-console")
+}
+
+fn document(title: &str, navigation: &str, body: &str, class: &str) -> Html<String> {
     Html(format!(
-        r#"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} | Plataforma Integrada</title><style>{AUTH_STYLES}</style></head><body><main class="auth-page"><nav aria-label="Conta"><a href="/">Visão geral</a> · <a href="/conta/senha">Alterar senha</a> · <a href="/conta/sessoes">Sessões ativas</a> · <a href="/ajuda">Ajuda</a></nav><h1>{title}</h1>{body}</main></body></html>"#
+        r#"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} | Plataforma Integrada</title><style>{AUTH_STYLES}</style></head><body><main class="auth-page{class}">{navigation}<h1>{title}</h1>{body}</main></body></html>"#
     ))
 }
 
@@ -56,7 +70,7 @@ pub async fn activation(State(service): State<Service>, headers: HeaderMap) -> R
         "Ativar conta ou redefinir senha",
         |token| {
             format!(
-                r#"<form method="post" action="/ativar-conta"><input type="hidden" name="csrf" value="{token}"><label>Código recebido <input name="token" maxlength="64" autocomplete="one-time-code" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="15" maxlength="1024" required></label><button type="submit">Salvar senha</button></form><p><a href="/entrar">Voltar para Entrar</a></p>"#
+                r#"<form method="post" action="/ativar-conta"><input type="hidden" name="csrf" value="{token}"><label>Código recebido <input name="token" maxlength="64" autocomplete="one-time-code" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" maxlength="1024" required></label><button type="submit">Salvar senha</button></form><p><a href="/entrar">Voltar para Entrar</a></p>"#
             )
         },
     )
@@ -115,7 +129,7 @@ pub async fn password(
         &protect_forms(
             &service,
             format!(
-                r#"{}<form method="post"><label>Senha atual <input type="password" name="current" autocomplete="current-password" maxlength="1024" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="15" maxlength="1024" required></label><button type="submit">Salvar senha</button></form>{}"#,
+                r#"{}<form method="post"><label>Senha atual <input type="password" name="current" autocomplete="current-password" maxlength="1024" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" maxlength="1024" required></label><button type="submit">Salvar senha</button></form>{}"#,
                 if who.must_change_password {
                     "<p>Troque a senha temporária para acessar a plataforma.</p>"
                 } else {
@@ -129,8 +143,8 @@ pub async fn password(
     ))
 }
 
-pub fn challenge(secret: &str) -> Response {
-    page("Código de acesso", &format!(r#"<p>Entregue este código por um canal privado. Ele expira em 30 minutos e permite um único uso em <a href="/ativar-conta">Ativar conta ou redefinir senha</a>.</p><p><output>{}</output></p><a href="/administracao/usuarios">Voltar à administração</a>"#, escape(secret))).into_response()
+pub(super) async fn challenge(service: &Service, who: &Principal, secret: &str) -> Response {
+    super::admin_panel::render(service, who, super::admin_panel::Section::Users, "Código de acesso", &format!(r#"<p>Entregue este código por um canal privado. Ele expira em 30 minutos e permite um único uso em <a href="/ativar-conta">Ativar conta ou redefinir senha</a>.</p><p><output>{}</output></p><a href="/administracao/usuarios">Voltar à administração</a>"#, escape(secret))).await.into_response()
 }
 
 pub async fn sessions(
@@ -287,10 +301,13 @@ async fn render_users(
         more,
     ));
     Ok(render(
+        service,
+        who,
         Section::Users,
         "Administração de usuários",
         &protect_forms(service, body, headers, who)?,
-    ))
+    )
+    .await)
 }
 
 fn user_body(

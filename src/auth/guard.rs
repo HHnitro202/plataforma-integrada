@@ -105,7 +105,11 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
                 | "/administracao/sessoes"
                 | "/administracao/empresas"
         );
-    let dashboard_read = method == Method::POST && path == "/api/platform-status";
+    let dashboard_read = method == Method::POST
+        && matches!(
+            path.as_str(),
+            "/api/platform-status" | "/api/admin-console-access"
+        );
     if !matches!(method, Method::GET | Method::HEAD) {
         let origin = single(request.headers(), header::ORIGIN.as_str());
         let fetch_site = single(request.headers(), "sec-fetch-site");
@@ -241,39 +245,56 @@ fn validated_transport(service: &Service, request: &Request) -> Option<IpAddr> {
 
 /// The watcher sends reload notifications only. Its loopback connection
 /// receives a fresh WebSocket handshake with no browser credentials.
-pub fn reload_route<S: Clone + Send + Sync + 'static>(watcher_addr: SocketAddr) -> axum::Router<S> {
+pub fn reload_route<S: Clone + Send + Sync + 'static>(
+    watcher_addr: SocketAddr,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> axum::Router<S> {
     axum::Router::new().route(
         "/live_reload",
-        axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
-            use axum::extract::ws::Message;
-            use futures_util::StreamExt;
-            use tokio_tungstenite::tungstenite::Message as WatchMessage;
-
-            let url = format!("ws://{watcher_addr}/live_reload");
-            let Ok(Ok((mut watcher, _))) = tokio::time::timeout(
-                std::time::Duration::from_secs(2), tokio_tungstenite::connect_async(url),
-            ).await else {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            };
-            upgrade.max_message_size(16 * 1024).max_frame_size(16 * 1024).on_upgrade(move |mut browser| async move {
-                loop {
-                    tokio::select! {
-                        incoming = browser.recv() => match incoming {
-                            None | Some(Err(_) | Ok(Message::Close(_))) => break,
-                            _ => {}
-                        },
-                        update = watcher.next() => match update {
-                            Some(Ok(WatchMessage::Text(text))) => {
-                                if browser.send(Message::Text(text.as_str().into())).await.is_err() {
-                                    break;
-                                }
+        axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+            let mut stop = stop.clone();
+            async move {
+                use axum::extract::ws::Message;
+                use futures_util::StreamExt;
+                use tokio_tungstenite::tungstenite::Message as WatchMessage;
+                let url = format!("ws://{watcher_addr}/live_reload");
+                let connected = tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|requested| *requested) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    connected = tokio::time::timeout(
+                        std::time::Duration::from_secs(2), tokio_tungstenite::connect_async(url),
+                    ) => connected,
+                };
+                let Ok(Ok((mut watcher, _))) = connected else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                upgrade.max_message_size(16 * 1024).max_frame_size(16 * 1024).on_upgrade(move |mut browser| async move {
+                    let bridge = async {
+                        loop {
+                            tokio::select! {
+                                incoming = browser.recv() => match incoming {
+                                    None | Some(Err(_) | Ok(Message::Close(_))) => break,
+                                    _ => {}
+                                },
+                                update = watcher.next() => match update {
+                                    Some(Ok(WatchMessage::Text(text))) => {
+                                        if browser.send(Message::Text(text.as_str().into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(Ok(WatchMessage::Ping(_) | WatchMessage::Pong(_))) => {}
+                                    _ => break,
+                                },
                             }
-                            Some(Ok(WatchMessage::Ping(_) | WatchMessage::Pong(_))) => {}
-                            _ => break,
-                        },
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|requested| *requested) => {},
+                        _ = bridge => {}
                     }
-                }
-            })
+                })
+            }
         }),
     )
 }

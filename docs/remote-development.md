@@ -21,7 +21,7 @@ PLATFORM_TRANSPORT=http LEPTOS_ENV=DEV \
   LEPTOS_SITE_ADDR=0.0.0.0:8080 \
   PLATFORM_AUTH_ORIGIN=http://192.168.0.163:8080 \
   PLATFORM_CLIENTS=192.168.0.0/24 \
-  cargo run --locked --bin platform-web --no-default-features --features ssr
+  cargo run --locked --bin platform-web --no-default-features --features ssr -- --dev
 ```
 
 Outside development, direct HTTP also requires `PLATFORM_ALLOW_INSECURE_HTTP=1`. Use it only for explicitly isolated internal testing.
@@ -100,7 +100,7 @@ cd /home/dev/projects/platform-bootstrap-identity-remediation
 cargo run --locked --bin platform-web --no-default-features --features ssr -- --provision-admin meu.usuario
 ```
 
-Open **Ativar conta** (`/ativar-conta`), use the single-use enrollment code and set a strong passphrase. Sign in at `/entrar`. The Administrator role covers all companies after migration 0015. In **Administração de usuários → Empresas autorizadas**, assign **Operador** or **Leitor** to grant other users access to specific companies.
+Open **Ativar conta** (`/ativar-conta`), use the single-use enrollment code and set a strong passphrase. Sign in at `/entrar`. Use **Administração → Acesso às empresas** to assign **Operador** or **Leitor**. Since migration 0017, these explicit company assignments also govern an administrator’s access to payroll.
 
 For authorized account recovery, run:
 
@@ -120,4 +120,14 @@ Apply migration 0016 as the database owner before launching this build. Open **V
 
 The web app can run with only `DATABASE_URL`. Login, registry access, payroll consultation, downloads and account administration remain available. The import screen reports that background processing is unavailable when no worker is running.
 
-To enable the integrated processor, provide the separate `PLATFORM_WORKER_DATABASE_URL` for the restricted `platform_worker` login and the existing storage configuration. See the [dedicated worker grants and publication procedure](identity-phase22.md). The web database login cannot serve as the worker login. An explicit `--worker` invocation requires a dedicated credential.
+To run the integrated processor, set `PLATFORM_WORKER_DATABASE_URL` in the ignored worktree `.env` with the separate `platform_worker` database login.
+
+```dotenv
+PLATFORM_WORKER_DATABASE_URL=postgresql://platform_worker:REPLACE_PASSWORD@REPLACE_DB_HOST:5432/platform?sslmode=require
+```
+
+The restricted login must have the [dedicated worker grants](../deploy/db-worker-grants.sql) on the same database as the web service. See the [worker setup and publication procedure](identity-phase22.md). Restart with `./scripts/dev-lan.sh` or run the server with `--dev` to start the integrated processor. A separate `--worker` process must use the same database and managed storage directory as the server. Check **Administração → Saúde do sistema** for processor availability. If the processor is online and an import shows **Aguardando revisão e autorização da origem**, follow the publication approval procedure for that import.
+
+### Stopping the server
+
+Use Ctrl+C in the terminal running the launcher. The application also handles SIGTERM. It closes the listener and the development reload connection, stops claiming imports and drains work already in progress. `PLATFORM_SHUTDOWN_SECONDS` sets the application deadline in seconds (default 15, permitted range 1–120). An interrupted import remains subject to the existing retry, reconciliation and publication rules. Use the launcher for development. It runs `cargo leptos watch` in its own session, forwards the stop to the watcher and server, and cleans up children that are still running after the deadline. This covers a cargo-leptos 0.3.12 hang reproduced with a connected reload WebSocket.

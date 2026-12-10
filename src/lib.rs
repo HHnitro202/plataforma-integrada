@@ -73,3 +73,16 @@ pub(crate) fn csrf_header(
         request
     }
 }
+
+#[cfg(feature = "ssr")]
+pub fn runtime_shutdown_seconds() -> anyhow::Result<u64> {
+    let seconds = config::setting("PLATFORM_SHUTDOWN_SECONDS")?
+        .map(|value| value.parse::<u64>())
+        .transpose()?
+        .unwrap_or(15);
+    anyhow::ensure!(
+        (1..=120).contains(&seconds),
+        "PLATFORM_SHUTDOWN_SECONDS must be between 1 and 120"
+    );
+    Ok(seconds)
+}

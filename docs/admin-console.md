@@ -1,10 +1,11 @@
 # Console de administração
 
-Na página **Visão geral**, selecione **Administração** ao lado do título. O link aparece para contas com as permissões de administração de usuários e leitura de auditoria. As telas são renderizadas no servidor. O navegador recebe somente os dados necessários à tela, com `Cache-Control: no-store`.
+No menu lateral, selecione **Administração**. O link e a página inicial exigem a permissão de administrar usuários. Auditoria e Segurança exigem leitura de auditoria. As telas são renderizadas no servidor. O navegador recebe somente os dados necessários à tela, com `Cache-Control: no-store`.
 
 | Caminho | Tela | Permissão |
 | --- | --- | --- |
-| `GET /administracao` | Visão geral | `users.manage` e `audit.read` |
+| `POST /api/admin-console-access` | Visibilidade da Administração no menu lateral | Sessão autenticada com origem válida; retorna a presença de `users.manage` |
+| `GET /administracao`, `/administracao/` | Visão geral e redirecionamento canônico | `users.manage`; as seções de auditoria exigem `audit.read` |
 | `GET /administracao/usuarios` | Diretório, busca e ações de conta | `users.manage` |
 | `POST /administracao/usuarios` | Criação, recuperação, status, funções e revogação em massa de sessões | `users.manage`, sessão recente e escopo quando houver empresa |
 | `GET /administracao/funcoes` | Matriz de funções e origem das permissões efetivas | `users.manage` |
@@ -23,7 +24,7 @@ Toda escrita usa a proteção CSRF existente. Nas atribuições em lote, o servi
 
 1. Crie a conta em **Usuários**. Entregue o código de ativação por um canal seguro.
 2. Use **Acesso às empresas** para localizar a conta ou a empresa. Escolha Leitor ou Operador e revise o resultado após salvar.
-3. Abra **Permissões efetivas** na ficha da conta para ver cada permissão e a função que a concede. As funções existentes são consultáveis na matriz e definidas no banco. O modelo vigente permite que permissões explícitas em uma função global cubram todas as empresas. Acesso à folha é sempre verificado pelo servidor pelas permissões efetivas.
+3. Abra **Permissões efetivas** na ficha da conta para ver cada permissão e a função que a concede. As funções existentes são consultáveis na matriz e definidas no banco. O modelo vigente permite que permissões explícitas em uma função global cubram todas as empresas. A migração 0017 retira as permissões de folha incluídas no perfil global de Administrador pela migração 0015. Atribuições existentes por empresa continuam válidas. Para consultar ou exportar dados de folha, associe explicitamente o perfil adequado à empresa.
 4. Recupere uma conta por meio da ação **Gerar código de recuperação**. Use **Sessões** para revogar uma sessão específica e a ficha de usuário para revogar todas.
 5. Consulte **Processamentos** para identificar a fase e o erro. A aprovação de manutenção continua sendo uma operação do servidor. Use o histórico do eSocial para as ações permitidas à sua conta.
 6. Em **Auditoria**, filtre por data, autor, código da ação, resultado, recurso ou empresa. Abra um evento para copiar sua referência. Eventos com escopo desconhecido ficam fora da consulta.
@@ -40,7 +41,7 @@ Toda escrita usa a proteção CSRF existente. Nas atribuições em lote, o servi
 
 Compile o frontend e o servidor pelo fluxo usual (`cargo leptos build`). A aplicação suporta os modos HTTP direto, HTTPS nativo e proxy confiável já configurados. Mantenha a mesma configuração e as credenciais dedicadas ao processador. O administrador inicial continua sendo provisionado em console protegido com `platform-web --provision-admin NOME_DE_USUARIO`. Acompanhe o procedimento de recuperação na documentação de identidade.
 
-Esta mudança usa o esquema até a migração 0016 e não inclui migrações adicionais. Para voltar, restaure o binário e os arquivos de frontend da mesma versão anterior. Alterações de cadastro, atribuições e revogações realizadas no console continuam no banco e na trilha de auditoria.
+A migração 0017 atualiza as permissões dos administradores existentes. Aplique-a com a conta proprietária antes de publicar o binário. Para reverter a interface, restaure o binário e o frontend anteriores. Mantenha as permissões mais restritas e trate qualquer mudança posterior por uma migração revisada. Alterações de cadastro, atribuições e revogações realizadas no console continuam no banco e na trilha de auditoria.
 
 ## Verificação em ambiente descartável
 
@@ -52,4 +53,13 @@ IDENTITY_TEST_UI=1 IDENTITY_TEST_ADMIN_CONSOLE=1 \
   node scripts/test-auth-browser.mjs
 ```
 
-O teste usa dois contextos independentes do Chromium e grava capturas com dados fictícios. Para testar armazenamento indisponível, configure uma origem gerenciada inválida no serviço de teste e use `IDENTITY_TEST_DEGRADED_STORAGE=1`. Esse modo encerra o teste após as verificações administrativas, pois as importações precisam do armazenamento.
+O teste usa dois contextos independentes do Chromium e grava capturas com dados fictícios. Para verificar uma conta da versão anterior sem reenrolamento, use uma cópia descartável com a conta fictícia existente `alpha.admin` e `IDENTITY_TEST_EXISTING_ADMIN=1`. Use `IDENTITY_TEST_SIGNAL_PID` somente para indicar o PID do servidor descartável quando quiser verificar o desligamento com o Chromium conectado. Para testar armazenamento indisponível, configure uma origem gerenciada inválida no serviço de teste e use `IDENTITY_TEST_DEGRADED_STORAGE=1`. Esse modo encerra o teste após as verificações administrativas, pois as importações precisam do armazenamento.
+
+
+Para verificar a recuperação depois de um desligamento, prepare o banco descartável vazio `identity_shutdown_worker_test`, aplique as migrações e os privilégios de `deploy/db-worker-grants.sql`, e informe o socket e a porta do PostgreSQL descartável:
+
+```bash
+IDENTITY_TEST_PG_SOCKET=/tmp/teste/multi-user-tools/socket IDENTITY_TEST_PG_PORT=55491 node scripts/test-shutdown.mjs
+```
+
+O teste segura o bloqueio de publicação, confirma o fim da sessão do processador após o prazo e reinicia o servidor na mesma porta. O evento fictício fica visível somente após a publicação recuperada.

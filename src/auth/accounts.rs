@@ -33,6 +33,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>(service: Service) -> Router<S> {
         )
         .route("/administracao", get(admin_panel::overview))
         .route(
+            "/administracao/",
+            get(|| async { Redirect::to("/administracao") }),
+        )
+        .route(
             "/administracao/sessoes",
             get(admin_panel::sessions).post(administration::terminate_session),
         )

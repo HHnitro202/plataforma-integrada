@@ -187,7 +187,7 @@ async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<
     .await?;
     tx.commit().await?;
     Ok(match secret {
-        Some(secret) => pages::challenge(&secret),
+        Some(secret) => pages::challenge(service, who, &secret).await,
         None => Redirect::to("/administracao/usuarios").into_response(),
     })
 }

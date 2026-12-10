@@ -26,6 +26,7 @@ pub async fn connect() -> Result<PgPool> {
 pub fn connect_lazy() -> Result<PgPool> {
     pool_options()
         .after_connect(|conn, _| Box::pin(async move {
+            monitor_disconnect(conn).await?;
             let restricted: bool = sqlx::query_scalar(
                 "SELECT session_user='platform_app' AND current_user=session_user
                     AND current_setting('server_version_num')::int >= 170000
@@ -101,6 +102,7 @@ pub async fn optional_worker_connection() -> Result<Option<PgPool>> {
         return Ok(None);
     };
     let pool = pool_options()
+        .after_connect(|conn, _| Box::pin(monitor_disconnect(conn)))
         .connect(url.trim())
         .await
         .map_err(|_| anyhow::anyhow!("Worker PostgreSQL connection failed"))?;
@@ -118,4 +120,13 @@ pub async fn optional_worker_connection() -> Result<Option<PgPool>> {
         "Worker requires the separate platform_worker role with no auth or audit access"
     );
     Ok(Some(pool))
+}
+
+// PostgreSQL can remain blocked on a lock after a client process has exited.
+// Enable the server-side socket check so abandoned transactions release locks.
+async fn monitor_disconnect(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+    sqlx::query("SET client_connection_check_interval = '1s'")
+        .execute(conn)
+        .await?;
+    Ok(())
 }

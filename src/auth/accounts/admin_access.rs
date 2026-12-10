@@ -85,7 +85,14 @@ pub(super) async fn roles(
     } else {
         body.push_str(r#"<p>Abra <a href="/administracao/usuarios">Usuários</a> e selecione «Permissões efetivas» para inspecionar uma conta.</p>"#);
     }
-    Ok(render(Section::Roles, "Funções e permissões", &body))
+    Ok(render(
+        &service,
+        &who,
+        Section::Roles,
+        "Funções e permissões",
+        &body,
+    )
+    .await)
 }
 
 pub(super) fn role_label(role: &str) -> String {
@@ -284,7 +291,14 @@ pub(super) async fn companies(
         write!(body,r#"<details class="admin-confirm"><summary>Alterar atribuições em lote</summary><p>Informe até 20 nomes de usuário, um por linha. A operação é aplicada à empresa selecionada e registrada na auditoria.</p><form method="post"><input type="hidden" name="company" value="{company}"><label>Usuários<textarea name="users" required maxlength="2580" rows="4"></textarea></label><label>Perfil<select name="role"><option value="viewer">Leitor</option><option value="operator">Operador</option></select></label><button name="operation" value="grant">Confirmar concessão</button><button name="operation" value="remove">Confirmar remoção</button></form></details>"#).unwrap();
         body = protect_forms(&service, body, &headers, &who)?;
     }
-    Ok(render(Section::Companies, "Acesso às empresas", &body))
+    Ok(render(
+        &service,
+        &who,
+        Section::Companies,
+        "Acesso às empresas",
+        &body,
+    )
+    .await)
 }
 
 pub(super) fn url_value(value: &str) -> String {

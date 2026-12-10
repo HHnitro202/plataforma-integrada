@@ -29,6 +29,8 @@ pub fn digest(value: &str) -> Vec<u8> {
     Sha256::digest(value.as_bytes()).to_vec()
 }
 
+pub(super) const MIN_PASSWORD_CHARS: usize = 8;
+
 const MEMORY_KIB: u32 = 19456;
 const ITERATIONS: u32 = 2;
 const LANES: u32 = 1;
@@ -68,16 +70,16 @@ pub fn read_bootstrap_password() -> anyhow::Result<String> {
     stdin.lock().take(1027).read_to_string(&mut input)?;
     let password = input.strip_suffix('\n').unwrap_or(&input);
     anyhow::ensure!(
-        (8..=1024).contains(&password.chars().count())
+        (MIN_PASSWORD_CHARS..=1024).contains(&password.chars().count())
             && password.len() <= 1024
             && !password.chars().any(char::is_control),
-        "Supply a temporary password of 8 to 1024 characters, up to 1024 bytes"
+        "Supply a temporary password of {MIN_PASSWORD_CHARS} to 1024 characters, up to 1024 bytes"
     );
     Ok(hash(password)?)
 }
 
 pub async fn new_hash(slots: Arc<Semaphore>, password: String) -> Result<String> {
-    if !(15..=1024).contains(&password.chars().count()) || password.len() > 1024 {
+    if !(MIN_PASSWORD_CHARS..=1024).contains(&password.chars().count()) || password.len() > 1024 {
         return Err(Error::Password);
     }
     let permit = slots.try_acquire_owned().map_err(|_| Error::Busy)?;
