@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 pub mod app;
+mod app_shell;
 #[cfg(feature = "ssr")]
 pub mod auth;
 #[cfg(feature = "ssr")]

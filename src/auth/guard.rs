@@ -1,4 +1,5 @@
 use super::{accounts, audit_denial, session, Error, Service, Transport};
+use crate::app_shell::{Screen, ShellSession};
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
@@ -141,9 +142,16 @@ pub async fn protect(State(service): State<Service>, mut request: Request, next:
             }
             if matches!(error, Error::Denied) && method == Method::GET && !path.starts_with("/api/")
             {
-                return secure(accounts::denied_page(), id);
+                let shell = ShellSession::for_request(&service, who, request.headers()).await;
+                return secure(accounts::denied_page(shell), id);
             }
             return secure(error.into_response(), id);
+        }
+        let presents_shell = matches!(method, Method::GET | Method::HEAD)
+            || (method == Method::POST && path == Screen::Users.path());
+        if presents_shell && Screen::from_path(&path).is_some() {
+            let shell = ShellSession::for_request(&service, who, request.headers()).await;
+            request.extensions_mut().insert(shell);
         }
         request.extensions_mut().insert(who.clone());
     }

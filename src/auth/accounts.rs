@@ -397,11 +397,23 @@ async fn activate(
 ) -> Result<Response> {
     check_entry(&service, &headers, &form.csrf, entry).await?;
     check_limit(&service.pool, "activation", "", None, entry).await?;
-    let result = activate_account(&service, entry, form).await;
-    if matches!(result, Err(Error::Authentication)) {
-        audit_denial(&service.pool, None, entry, "activation", "failure", None).await;
+    let csrf = form.csrf.clone();
+    match activate_account(&service, entry, form).await {
+        Err(Error::Authentication) => {
+            audit_denial(&service.pool, None, entry, "activation", "failure", None).await;
+            Ok(pages::activation_failed(
+                &csrf,
+                axum::http::StatusCode::UNAUTHORIZED,
+                "Não foi possível usar este código. Confira os dados ou solicite um novo código.",
+            ))
+        }
+        Err(Error::Input) => Ok(pages::activation_failed(
+            &csrf,
+            axum::http::StatusCode::BAD_REQUEST,
+            "Confira os requisitos da nova senha e tente novamente.",
+        )),
+        result => result,
     }
-    result
 }
 
 async fn activate_account(service: &Service, entry: Entry, form: Activation) -> Result<Response> {

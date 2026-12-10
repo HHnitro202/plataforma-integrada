@@ -1,8 +1,9 @@
 use super::{
-    admin_panel::{pagination, render, Section, PAGE_SIZE},
+    admin_panel::{pagination, render, PAGE_SIZE},
     pages::{escape, protect_forms},
     Error, Principal, Result, Service,
 };
+use crate::app_shell::{Screen, ShellSession};
 use axum::{
     extract::{Extension, Query, State},
     http::HeaderMap,
@@ -42,6 +43,7 @@ fn category(code: &str, global: bool) -> &'static str {
 pub(super) async fn roles(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filter): Query<AccessQuery>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "users.manage").await?;
@@ -85,14 +87,7 @@ pub(super) async fn roles(
     } else {
         body.push_str(r#"<p>Abra <a href="/administracao/usuarios">Usuários</a> e selecione «Permissões efetivas» para inspecionar uma conta.</p>"#);
     }
-    Ok(render(
-        &service,
-        &who,
-        Section::Roles,
-        "Funções e permissões",
-        &body,
-    )
-    .await)
+    Ok(render(&shell, Screen::Roles, "Funções e permissões", &body))
 }
 
 pub(super) fn role_label(role: &str) -> String {
@@ -173,6 +168,7 @@ async fn effective(service: &Service, who: &Principal, user: Uuid) -> Result<Str
 pub(super) async fn companies(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filter): Query<AccessQuery>,
     headers: HeaderMap,
 ) -> Result<Html<String>> {
@@ -292,13 +288,11 @@ pub(super) async fn companies(
         body = protect_forms(&service, body, &headers, &who)?;
     }
     Ok(render(
-        &service,
-        &who,
-        Section::Companies,
+        &shell,
+        Screen::CompanyAccess,
         "Acesso às empresas",
         &body,
-    )
-    .await)
+    ))
 }
 
 pub(super) fn url_value(value: &str) -> String {

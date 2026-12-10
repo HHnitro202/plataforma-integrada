@@ -1,5 +1,6 @@
 use super::super::crypto::MIN_PASSWORD_CHARS;
 use super::{session, Error, Principal, Result, Service};
+use crate::app_shell::{native_page, Screen, ShellSession};
 use axum::{
     extract::{Extension, Query, State},
     http::{HeaderMap, StatusCode},
@@ -24,56 +25,51 @@ pub fn help_link(topic: &str) -> String {
     )
 }
 
-const AUTH_STYLES: &str = include_str!("../../../style/auth.css");
-
-pub(super) fn page(title: &str, body: &str) -> Html<String> {
-    document(
-        title,
-        r#"<nav aria-label="Conta"><a href="/">Visão geral</a> · <a href="/conta/senha">Alterar senha</a> · <a href="/conta/sessoes">Sessões ativas</a> · <a href="/ajuda">Ajuda</a></nav>"#,
-        body,
-        "",
-    )
-}
-
-pub(super) fn admin_page(title: &str, navigation: &str, body: &str) -> Html<String> {
-    document(title, navigation, body, " admin-console")
-}
-
-fn document(title: &str, navigation: &str, body: &str, class: &str) -> Html<String> {
-    Html(format!(
-        r#"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} | Plataforma Integrada</title><style>{AUTH_STYLES}</style></head><body><main class="auth-page{class}">{navigation}<h1>{title}</h1>{body}</main></body></html>"#
-    ))
-}
-
-pub fn denied_page() -> Response {
-    (StatusCode::FORBIDDEN, page("Acesso negado", "<p>Seu usuário não tem permissão para acessar esta página. Solicite acesso à pessoa responsável pela administração.</p>")).into_response()
+pub fn denied_page(shell: ShellSession) -> Response {
+    let page = native_page(
+        "Acesso negado",
+        r#"<p class="notice">Seu usuário não tem permissão para abrir esta página. Solicite acesso à pessoa responsável pela administração.</p><p><a href="/">Voltar à visão geral</a></p>"#,
+        Some((None, shell)),
+    );
+    (StatusCode::FORBIDDEN, page).into_response()
 }
 
 fn login_body(csrf: &str, error: &str) -> String {
     format!(
-        r#"{error}<form method="post" action="/entrar"><input type="hidden" name="csrf" value="{csrf}"><label>Nome de usuário <input name="login" autocomplete="username" maxlength="128" required autofocus></label><label>Senha <input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label><button type="submit">Entrar</button></form><p><a href="/ativar-conta">Ativar conta ou redefinir senha</a></p>"#
+        r#"{error}<form method="post" action="/entrar"><input type="hidden" name="csrf" value="{csrf}"><label>Nome de usuário <input name="login" autocomplete="username" maxlength="128" required autofocus></label><label>Senha <input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label><button type="submit">Entrar</button></form><p><a href="/ativar-conta">Ativar conta ou redefinir senha</a></p><p><a href="/ajuda#primeiro-acesso">Ajuda com o primeiro acesso</a></p>"#
     )
 }
 
 pub fn login_failed(csrf: &str) -> Response {
-    (StatusCode::UNAUTHORIZED, page("Entrar", &login_body(&escape(csrf), "<p role=\"alert\">Não foi possível entrar. Confira os dados ou solicite acesso novamente.</p>"))).into_response()
+    (StatusCode::UNAUTHORIZED, native_page("Entrar", &login_body(&escape(csrf), "<p role=\"alert\">Não foi possível entrar. Confira os dados ou solicite acesso novamente.</p>"), None)).into_response()
 }
 
 pub async fn login(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
     entry(&service, headers, "Entrar", |token| login_body(token, ""))
 }
 
-pub async fn activation(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
-    entry(
-        &service,
-        headers,
-        "Ativar conta ou redefinir senha",
-        |token| {
-            format!(
-                r#"<form method="post" action="/ativar-conta"><input type="hidden" name="csrf" value="{token}"><label>Código recebido <input name="token" maxlength="64" autocomplete="one-time-code" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" maxlength="1024" required></label><button type="submit">Salvar senha</button></form><p><a href="/entrar">Voltar para Entrar</a></p>"#
-            )
-        },
+const ACTIVATION_TITLE: &str = "Ativar conta ou redefinir senha";
+
+fn activation_body(token: &str, feedback: &str) -> String {
+    format!(
+        r#"{feedback}<form method="post" action="/ativar-conta"><input type="hidden" name="csrf" value="{token}"><label>Código recebido <input name="token" maxlength="64" autocomplete="one-time-code" required></label><label>Nova senha <input type="password" name="password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" maxlength="1024" required></label><button type="submit">Salvar senha</button></form><p><a href="/entrar">Voltar para entrar</a></p><p><a href="/ajuda#ativacao">Ajuda com a ativação</a></p>"#
     )
+}
+
+pub async fn activation(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
+    entry(&service, headers, ACTIVATION_TITLE, |token| {
+        activation_body(token, "")
+    })
+}
+
+pub(super) fn activation_failed(csrf: &str, status: StatusCode, message: &str) -> Response {
+    let feedback = format!(r#"<p role="alert">{}</p>"#, escape(message));
+    let page = native_page(
+        ACTIVATION_TITLE,
+        &activation_body(&escape(csrf), &feedback),
+        None,
+    );
+    (status, page).into_response()
 }
 
 fn entry(
@@ -84,7 +80,7 @@ fn entry(
 ) -> Result<Response> {
     let token = session::cookie(service, &headers, session::Cookie::Entry)
         .map_or_else(super::crypto::token, Ok)?;
-    let mut response = page(title, &body(&token)).into_response();
+    let mut response = native_page(title, &body(&token), None).into_response();
     session::set_cookie(
         service,
         response.headers_mut(),
@@ -123,8 +119,9 @@ pub async fn password(
     State(service): State<Service>,
     headers: HeaderMap,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
 ) -> Result<Html<String>> {
-    Ok(page(
+    Ok(native_page(
         "Alterar senha",
         &protect_forms(
             &service,
@@ -140,17 +137,28 @@ pub async fn password(
             &headers,
             &who,
         )?,
+        Some((Some(Screen::Password), shell)),
     ))
 }
 
-pub(super) async fn challenge(service: &Service, who: &Principal, secret: &str) -> Response {
-    super::admin_panel::render(service, who, super::admin_panel::Section::Users, "Código de acesso", &format!(r#"<p>Entregue este código por um canal privado. Ele expira em 30 minutos e permite um único uso em <a href="/ativar-conta">Ativar conta ou redefinir senha</a>.</p><p><output>{}</output></p><a href="/administracao/usuarios">Voltar à administração</a>"#, escape(secret))).await.into_response()
+pub(super) fn challenge(shell: &ShellSession, secret: &str) -> Response {
+    super::admin_panel::render(
+        shell,
+        Screen::Users,
+        "Código de acesso",
+        &format!(
+            r#"<p>Entregue este código por um canal privado. Ele expira em 30 minutos e permite um único uso em <a href="/ativar-conta">Ativar conta ou redefinir senha</a>.</p><p><output>{}</output></p><a href="/administracao/usuarios">Voltar à administração</a>"#,
+            escape(secret),
+        ),
+    )
+    .into_response()
 }
 
 pub async fn sessions(
     State(service): State<Service>,
     headers: HeaderMap,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
 ) -> Result<Html<String>> {
     let list: Vec<(Uuid,String,String)> = sqlx::query_as("SELECT id,to_char(created_at,'YYYY-MM-DD HH24:MI TZ'),
         to_char(seen_at,'YYYY-MM-DD HH24:MI TZ') FROM auth.sessions WHERE user_id=$1 AND revoked_at IS NULL
@@ -167,11 +175,12 @@ pub async fn sessions(
         };
         write!(body,r#"<tr><td>{created}{current}</td><td>{seen}</td><td><form method="post"><button name="session" value="{session}">Encerrar sessão</button></form></td></tr>"#).expect("String");
     }
-    body.push_str(r#"</tbody></table></div><form method="post"><button name="session" value="all">Encerrar todas as minhas sessões</button></form><form method="post" action="/sair"><button>Sair</button></form>"#);
+    body.push_str(r#"</tbody></table></div><form method="post"><button name="session" value="all">Encerrar todas as minhas sessões</button></form><form id="sair" method="post" action="/sair"><button>Sair</button></form>"#);
     body.push_str(&help_link("sessao"));
-    Ok(page(
+    Ok(native_page(
         "Sessões ativas",
         &protect_forms(&service, body, &headers, &who)?,
+        Some((Some(Screen::Sessions), shell)),
     ))
 }
 
@@ -199,32 +208,35 @@ pub async fn users(
     State(service): State<Service>,
     headers: HeaderMap,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filters): Query<UserFilters>,
 ) -> Result<Html<String>> {
-    render_users(&service, &headers, &who, None, filters).await
+    render_users(&service, &headers, &who, &shell, None, filters).await
 }
 
 pub(super) async fn users_page(
     service: &Service,
     headers: &HeaderMap,
     who: &Principal,
+    shell: &ShellSession,
     retry: Option<(&super::administration::AdminEdit, &str)>,
 ) -> Result<Html<String>> {
     let filters = UserFilters::default();
-    render_users(service, headers, who, retry, filters).await
+    render_users(service, headers, who, shell, retry, filters).await
 }
 
 async fn render_users(
     service: &Service,
     headers: &HeaderMap,
     who: &Principal,
+    shell: &ShellSession,
     retry: Option<(&super::administration::AdminEdit, &str)>,
     filters: UserFilters,
 ) -> Result<Html<String>> {
     use super::{
         admin_access::url_value,
         admin_jobs::option,
-        admin_panel::{pagination, render, Section, PAGE_SIZE},
+        admin_panel::{pagination, render, PAGE_SIZE},
     };
     who.global(&service.pool, "users.manage").await?;
     let scope = who.scope(&service.pool, "companies.access").await?;
@@ -301,13 +313,11 @@ async fn render_users(
         more,
     ));
     Ok(render(
-        service,
-        who,
-        Section::Users,
+        shell,
+        Screen::Users,
         "Administração de usuários",
         &protect_forms(service, body, headers, who)?,
-    )
-    .await)
+    ))
 }
 
 fn user_body(
@@ -445,9 +455,10 @@ fn user_body(
     body
 }
 
-pub async fn help() -> Html<String> {
-    page(
+pub async fn help(shell: Option<Extension<ShellSession>>) -> Html<String> {
+    native_page(
         "Central de ajuda",
         include_str!("../../../docs/pt-BR/acesso.html"),
+        shell.map(|Extension(shell)| (Some(Screen::Help), shell)),
     )
 }

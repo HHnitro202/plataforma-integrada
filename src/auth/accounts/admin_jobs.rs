@@ -1,9 +1,10 @@
 use super::{
     admin_access::url_value,
-    admin_panel::{pagination, render, Section, PAGE_SIZE},
+    admin_panel::{pagination, render, PAGE_SIZE},
     pages::escape,
     Error, Principal, Result, Service,
 };
+use crate::app_shell::{Screen, ShellSession};
 use axum::{
     extract::{Extension, Query, State},
     response::Html,
@@ -99,6 +100,7 @@ struct Job {
 pub(super) async fn jobs(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filter): Query<JobFilters>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "users.manage").await?;
@@ -228,7 +230,7 @@ pub(super) async fn jobs(
         page,
         rows.len() > PAGE_SIZE as usize,
     ));
-    Ok(render(&service, &who, Section::Jobs, "Processamentos", &body).await)
+    Ok(render(&shell, Screen::Jobs, "Processamentos", &body))
 }
 
 pub(super) fn option(body: &mut String, value: &str, label: &str, selected: bool) {

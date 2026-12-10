@@ -1,4 +1,5 @@
 use super::{challenge, invalidate_challenges, new_username, normalized, pages, revoke};
+use crate::app_shell::ShellSession;
 use crate::auth::{audit_change, Error, Principal, Result, Service};
 use axum::{
     extract::{Extension, State},
@@ -26,6 +27,7 @@ pub(super) struct AdminEdit {
 pub(super) async fn admin(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     headers: HeaderMap,
     Form(input): Form<AdminEdit>,
 ) -> Result<Response> {
@@ -33,16 +35,23 @@ pub(super) async fn admin(
     match apply(&service, &who, &input).await {
         Err(Error::Database(error)) => {
             if let Some((status, message)) = crate::auth::mutation_error(&error) {
-                if let Ok(page) =
-                    super::pages::users_page(&service, &headers, &who, Some((&input, message)))
-                        .await
+                if let Ok(page) = super::pages::users_page(
+                    &service,
+                    &headers,
+                    &who,
+                    &shell,
+                    Some((&input, message)),
+                )
+                .await
                 {
                     return Ok((status, page).into_response());
                 }
             }
             Err(Error::Database(error))
         }
-        other => other,
+        Ok(Some(secret)) => Ok(pages::challenge(&shell, &secret)),
+        Ok(None) => Ok(Redirect::to("/administracao/usuarios").into_response()),
+        Err(error) => Err(error),
     }
 }
 
@@ -123,7 +132,7 @@ async fn assign_initial_role(
     Ok(())
 }
 
-async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<Response> {
+async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<Option<String>> {
     let mut tx = crate::auth::transaction::begin(&service.pool).await?;
     admin_guard(&mut tx).await?;
     who.guard(&mut tx, input.user).await?;
@@ -186,10 +195,7 @@ async fn apply(service: &Service, who: &Principal, input: &AdminEdit) -> Result<
     )
     .await?;
     tx.commit().await?;
-    Ok(match secret {
-        Some(secret) => pages::challenge(service, who, &secret).await,
-        None => Redirect::to("/administracao/usuarios").into_response(),
-    })
+    Ok(secret)
 }
 
 async fn update_user(

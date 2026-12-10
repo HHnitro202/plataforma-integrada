@@ -4,6 +4,7 @@ use super::{
     admin_system::{self, AdminRuntime},
     pages, Error, Principal, Result, Service,
 };
+use crate::app_shell::{Screen, ShellSession};
 use axum::{
     extract::{Extension, Query, State},
     http::HeaderMap,
@@ -16,112 +17,13 @@ use uuid::Uuid;
 const IDLE_MINUTES: i64 = 5;
 pub(super) const PAGE_SIZE: i64 = 50;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Section {
-    Overview,
-    Users,
-    Sessions,
-    Audit,
-    Roles,
-    Companies,
-    Jobs,
-    Security,
-    Health,
-    Settings,
-    Diagnostics,
-    Help,
-}
-
-pub(super) async fn render(
-    service: &Service,
-    who: &Principal,
-    section: Section,
+pub(super) fn render(
+    shell: &ShellSession,
+    screen: Screen,
     title: &str,
     body: &str,
 ) -> Html<String> {
-    let (console, audit) = tokio::join!(
-        bounded_read(who.can_open_admin_console(&service.pool)),
-        bounded_read(who.has_global(&service.pool, "audit.read")),
-    );
-    render_navigation(
-        section,
-        title,
-        body,
-        console.unwrap_or_default(),
-        audit.unwrap_or_default(),
-    )
-}
-
-fn render_navigation(
-    section: Section,
-    title: &str,
-    body: &str,
-    console: bool,
-    audit: bool,
-) -> Html<String> {
-    let entry = if console {
-        "/administracao"
-    } else {
-        "/administracao/auditoria"
-    };
-    let mut content = format!(
-        r#"<p class="admin-crumb"><a href="/">Plataforma</a> / <a href="{entry}">Administração</a> / {title}</p><nav class="admin-nav" aria-label="Painel administrativo">"#,
-    );
-    for (item, href, label) in [
-        (Section::Overview, "/administracao", "Visão geral"),
-        (Section::Users, "/administracao/usuarios", "Usuários"),
-        (
-            Section::Roles,
-            "/administracao/funcoes",
-            "Funções e permissões",
-        ),
-        (
-            Section::Companies,
-            "/administracao/empresas",
-            "Acesso às empresas",
-        ),
-        (
-            Section::Jobs,
-            "/administracao/processamentos",
-            "Processamentos",
-        ),
-        (Section::Security, "/administracao/seguranca", "Segurança"),
-        (Section::Health, "/administracao/saude", "Saúde do sistema"),
-        (
-            Section::Settings,
-            "/administracao/configuracoes",
-            "Configurações",
-        ),
-        (
-            Section::Diagnostics,
-            "/administracao/diagnostico",
-            "Diagnóstico",
-        ),
-        (
-            Section::Help,
-            "/administracao/ajuda",
-            "Ajuda administrativa",
-        ),
-        (Section::Sessions, "/administracao/sessoes", "Sessões"),
-        (Section::Audit, "/administracao/auditoria", "Auditoria"),
-    ] {
-        let visible = if matches!(item, Section::Audit | Section::Security) {
-            audit
-        } else {
-            console
-        };
-        if !visible {
-            continue;
-        }
-        let current = if item == section {
-            r#" aria-current="page""#
-        } else {
-            ""
-        };
-        write!(content, r#"<a href="{href}"{current}>{label}</a>"#).expect("String");
-    }
-    content.push_str("</nav>");
-    pages::admin_page(title, &content, body)
+    crate::app_shell::native_page(title, body, Some((Some(screen), shell.clone())))
 }
 
 const LIVE_SESSIONS: &str = "FROM auth.sessions s JOIN auth.users u ON u.id=s.user_id
@@ -132,6 +34,7 @@ const LIVE_SESSIONS: &str = "FROM auth.sessions s JOIN auth.users u ON u.id=s.us
 pub(super) async fn overview(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filters): Query<Filters>,
     runtime: Option<Extension<AdminRuntime>>,
 ) -> Result<Html<String>> {
@@ -270,12 +173,11 @@ pub(super) async fn overview(
         }
         body.push_str(r#"<p><a href="/administracao/auditoria">Abrir auditoria</a> · <a href="/administracao/seguranca">Ver indicadores de segurança</a></p>"#);
     }
-    Ok(render_navigation(
-        Section::Overview,
+    Ok(render(
+        &shell,
+        Screen::Administration,
         "Painel administrativo",
         &body,
-        true,
-        audit_allowed,
     ))
 }
 
@@ -371,6 +273,7 @@ fn chart(body: &mut String, title: &str, labels: [&str; 3], rows: &[(String, i64
 pub(super) async fn security(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filters): Query<Filters>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "audit.read").await?;
@@ -404,7 +307,7 @@ pub(super) async fn security(
         &auth_activity(&service, range).await?,
     );
     body.push_str(r#"<p>Bloqueios de login são contabilizados por endereço e minuto.</p><p><a href="/administracao/auditoria?security=true">Ver eventos de segurança</a> · <a href="/administracao/auditoria?action=grant_company">Ver concessões por empresa</a> · <a href="/administracao/auditoria?action=remove_company">Ver remoções por empresa</a></p>"#);
-    Ok(render(&service, &who, Section::Security, "Segurança", &body).await)
+    Ok(render(&shell, Screen::Security, "Segurança", &body))
 }
 
 #[derive(Default, Deserialize)]
@@ -486,6 +389,7 @@ fn duration(seconds: i64) -> String {
 pub(super) async fn sessions(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filters): Query<Filters>,
     headers: HeaderMap,
 ) -> Result<Html<String>> {
@@ -534,13 +438,11 @@ pub(super) async fn sessions(
     ));
     let body = pages::protect_forms(&service, body, &headers, &who)?;
     Ok(render(
-        &service,
-        &who,
-        Section::Sessions,
+        &shell,
+        Screen::PlatformSessions,
         "Sessões da plataforma",
         &body,
-    )
-    .await)
+    ))
 }
 
 fn event_label<'a>(action: &'a str, outcome: &str) -> &'a str {
@@ -594,6 +496,7 @@ fn date(raw: &str) -> Result<Option<chrono::NaiveDate>> {
 pub(super) async fn audit(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     Query(filters): Query<Filters>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "audit.read").await?;
@@ -653,13 +556,11 @@ pub(super) async fn audit(
     if filters.event.is_some() {
         let row = rows.first().ok_or(Error::Denied)?;
         return Ok(render(
-            &service,
-            &who,
-            Section::Audit,
+            &shell,
+            Screen::Audit,
             "Evento de auditoria",
             &audit_detail(row),
-        )
-        .await);
+        ));
     }
     let mut body = format!(
         r#"<form method="get" class="admin-filters">{}<label>Categoria <select name="security">"#,
@@ -732,13 +633,11 @@ pub(super) async fn audit(
         rows.len() > PAGE_SIZE as usize,
     ));
     Ok(render(
-        &service,
-        &who,
-        Section::Audit,
+        &shell,
+        Screen::Audit,
         "Auditoria da plataforma",
         &body,
-    )
-    .await)
+    ))
 }
 
 fn optional<T: std::str::FromStr>(raw: &str) -> Result<Option<T>> {

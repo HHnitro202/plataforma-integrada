@@ -84,6 +84,14 @@ async function browser() {
     async viewport(width, height) {
       await rpc('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: false}, sessionId);
     },
+    async press(key) {
+      const code = { Enter: 13, Escape: 27 }[key];
+      await rpc('Page.bringToFront', {}, sessionId);
+      const event = { key, code: key, windowsVirtualKeyCode: code };
+      const text = key === 'Enter' ? '\r' : undefined;
+      await rpc('Input.dispatchKeyEvent', { ...event, type: text ? 'keyDown' : 'rawKeyDown', text }, sessionId);
+      await rpc('Input.dispatchKeyEvent', { ...event, type: 'keyUp' }, sessionId);
+    },
     post: (path, form) => request(path, { method: 'POST', body: form }),
     async cookies() { return (await rpc('Network.getCookies', { urls: [origin] }, sessionId)).cookies; },
     async clear(name) { await rpc('Network.deleteCookies', { name, url: origin }, sessionId); },
@@ -131,11 +139,46 @@ async function idFor(login) {
   await first.visit('/administracao/usuarios');
   return first.evalPage(`[...document.querySelectorAll('details')].find(el => el.querySelector('summary').textContent.startsWith(${JSON.stringify(login + ' ·')})).querySelector('input[name=user]').value`);
 }
+const stageOneResolutions = [[1920, 1080], [1366, 768], [390, 844]];
+async function captureStageOne(page, name, path) {
+  const captures = process.env.IDENTITY_TEST_STAGE1_SCREENSHOTS;
+  if (!captures) return;
+  await mkdir(captures, { recursive: true, mode: 0o700 });
+  for (const [width, height] of stageOneResolutions) {
+    await page.viewport(width, height);
+    await page.visit(path);
+    assert.equal(await page.evalPage('location.pathname'), path);
+    const loaded = {
+      empresas: "document.querySelectorAll('.registry-choice').length > 0",
+      'horas-extras': "document.querySelector('main form select').options.length > 1",
+    }[name];
+    if (loaded) {
+      let ready = false;
+      for (let attempt = 0; attempt < 70 && !ready; attempt++) {
+        ready = await page.evalPage(loaded);
+        if (!ready) await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.equal(ready, true, name + ': dados disponíveis para captura');
+    }
+    const layout = await page.evalPage(`({
+      client: document.documentElement.clientWidth,
+      scroll: document.documentElement.scrollWidth,
+      heading: document.querySelectorAll('h1').length,
+      main: document.querySelectorAll('main').length
+    })`);
+    assert.ok(layout.scroll <= layout.client + 1, name + ' ' + width + ': ' + JSON.stringify(layout));
+    assert.equal(layout.heading, 1, name);
+    assert.equal(layout.main, 1, name);
+    await page.screenshot(captures + '/' + name + '-' + width + 'x' + height + '.png', width, height);
+  }
+  await page.viewport(1366, 768);
+}
+
 try {
   if (process.env.IDENTITY_TEST_EXISTING_ADMIN === '1') {
     assert.equal((await login(first, 'alpha.admin', password)).url, '/');
     await first.visit('/');
-    assert.equal(await first.evalPage(`document.querySelectorAll('.platform-account a[href="/administracao"]').length`), 1);
+    assert.equal(await first.evalPage(`document.querySelectorAll('.main-sidebar a[href="/administracao"]').length`), 1);
     const consolePage = await first.get('/administracao');
     assert.equal(consolePage.status, 200);
     assert.match(consolePage.text, /Contas cadastradas/);
@@ -152,8 +195,15 @@ try {
   assert.equal(await second.evalPage('location.pathname'), '/entrar');
   assert.equal((await second.get('/administracao')).url, '/entrar');
   assert.equal(await second.evalPage(`document.querySelectorAll('a[href="/administracao"]').length`), 0);
+  assert.equal(await second.evalPage("document.querySelectorAll('.main-sidebar, .platform-account').length"), 0);
+  assert.ok(await second.evalPage(`document.querySelector('a[href="/ajuda#primeiro-acesso"]') !== null`));
+  await captureStageOne(second, 'entrada', '/entrar');
+  await captureStageOne(second, 'ativacao', '/ativar-conta');
   assert.equal((await redeem(first, bootstrap, password)).url, '/entrar');
-  assert.equal((await redeem(second, bootstrap, password)).status, 401);
+  const usedCode = await redeem(second, bootstrap, password);
+  assert.equal(usedCode.status, 401);
+  assert.match(usedCode.text, /Não foi possível usar este código/);
+  assert.match(usedCode.text, /<form method="post" action="\/ativar-conta"/);
   const unknown = await login(second, 'unknown.example', password);
   const wrong = await login(first, 'alpha.admin', changed);
   assert.equal(unknown.status, 401);
@@ -217,12 +267,13 @@ try {
   assert.equal((await first.call('/api/esocial/import-jobs/batches',
     {files: [{name:'fictional.xml', bytes:32}]})).status, 403);
 
-  const consoleLink = '.platform-account a[href="/administracao"]';
+  const consoleLink = '.main-sidebar a[href="/administracao"]';
   const linkScript = 'document.querySelectorAll(' + JSON.stringify(consoleLink) + ')';
   await first.visit('/');
   assert.equal(await first.evalPage(linkScript + '.length'), 1);
-  assert.equal(await first.evalPage(`document.querySelectorAll('.main-sidebar a[href="/administracao"]').length`), 1);
-  assert.equal(await first.evalPage(`document.querySelector('.platform-account a[href="/conta/sessoes"]')`), null);
+  assert.equal(await first.evalPage(`document.querySelectorAll('a[href="/administracao"]').length`), 1);
+  assert.equal(await first.evalPage(`document.querySelector('.account-trigger strong').textContent`), 'alpha.admin');
+  assert.equal(await first.evalPage(`document.querySelector('.platform-account a[href="/conta/sessoes"]').textContent.trim()`), 'Minhas sessões');
   await first.evalPage(linkScript + '[0].click()');
   for (let attempt = 0; attempt < 50; attempt++) {
     if (await first.evalPage('location.pathname') === '/administracao') break;
@@ -248,7 +299,10 @@ try {
   const beta = await idFor('beta.office');
   await second.visit('/');
   assert.equal(await second.evalPage(`document.querySelectorAll('a[href="/administracao"]').length`), 0);
-  assert.equal(await second.evalPage(`document.querySelector('.platform-account a[href="/conta/sessoes"]').textContent`), 'Minha conta');
+  assert.equal(await second.evalPage(`document.querySelector('.account-trigger strong').textContent`), 'beta.office');
+  const deniedConsole = await second.get('/administracao');
+  assert.match(deniedConsole.text, /Acesso negado/);
+  assert.match(deniedConsole.text, /id="platform-navigation"/);
   assert.equal((await second.get('/administracao')).status, 403);
   assert.equal(JSON.parse((await second.post('/api/platform-status', {})).text).can_open_admin_console, false);
   assert.equal((await second.get('/administracao/usuarios')).status, 403);
@@ -288,8 +342,9 @@ try {
       const authorized = await first.get('/administracao' + path);
       assert.equal(authorized.status, 200, path + ': ' + authorized.text.slice(0,180));
       assert.ok(authorized.text.includes(heading), path + ': ' + heading);
-      assert.match(authorized.text, /class="auth-page admin-console"/);
-      assert.doesNotMatch(authorized.text, /<nav aria-label="Conta"/);
+      assert.match(authorized.text, /id="platform-navigation"/);
+      assert.equal((authorized.text.match(/class="layout"/g) || []).length, 1);
+      assert.equal((authorized.text.match(/aria-label="Conta"/g) || []).length, 1);
       assert.equal(authorized.cache, 'no-store');
       assert.equal((await second.get('/administracao' + path)).status, 403);
     }
@@ -376,6 +431,28 @@ try {
       process.exit(0);
     }
   }
+  await first.viewport(390, 844);
+  await first.visit('/');
+  await first.evalPage("document.querySelector('.shell-menu-button').focus()");
+  await first.press('Enter');
+  assert.equal(await first.evalPage("document.querySelector('#platform-navigation').matches(':popover-open')"), true);
+  await first.press('Escape');
+  assert.equal(await first.evalPage("document.querySelector('#platform-navigation').matches(':popover-open')"), false);
+  await first.evalPage("document.querySelector('.account-trigger').focus()");
+  await first.press('Enter');
+  assert.equal(await first.evalPage("document.querySelector('#platform-account').matches(':popover-open')"), true);
+  await first.evalPage("document.querySelector('#platform-account a[href=\"/conta/sessoes\"]').click()");
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (await first.evalPage("location.pathname") === '/conta/sessoes') break;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  assert.equal(await first.evalPage("document.querySelector('h1').textContent"), 'Sessões ativas');
+  assert.equal(await first.evalPage("document.querySelectorAll('.layout').length"), 1);
+  await first.viewport(1366, 768);
+  await captureStageOne(first, 'administracao', '/administracao');
+  await captureStageOne(first, 'usuarios', '/administracao/usuarios');
+  await captureStageOne(first, 'conta', '/conta/sessoes');
+  await captureStageOne(first, 'senha', '/conta/senha');
   const assignedAdmin = await idFor('alpha.admin');
   for (const company of [1, 2]) {
     assert.equal((await act({ action: 'grant_company', user: assignedAdmin, company, role: 'operator' })).status, 200);
@@ -426,15 +503,21 @@ try {
   assert.equal(absentCpf.text, establishmentConflict.text);
   assert.equal((await second.call('/api/esocial/consulta/exportar/xlsx',
     { company_id: 1, first: '2026-01', last: '2026-01' })).status, 403);
+  await captureStageOne(first, 'visao-geral', '/');
+  await captureStageOne(first, 'empresas', '/empresas');
+  await captureStageOne(first, 'horas-extras', '/esocial/horas-extras/consulta');
   if (process.env.IDENTITY_TEST_UI === '1') {
     await second.visit('/empresas');
+    const companyName = db('SELECT legal_name FROM core.companies WHERE id=2');
+    assert.ok(companyName);
     const ready = await second.evalPage(`new Promise(resolve => {
+      const company = ${JSON.stringify(companyName)};
       let attempt = 0;
       const timer = setInterval(() => {
         const choice = [...document.querySelectorAll('.registry-choice')]
-          .find(el => el.textContent.startsWith('Empresa fictícia B'));
+          .find(el => el.textContent.startsWith(company));
         const input = document.querySelector('input[name=legal_name]');
-        if (input?.value === 'Empresa fictícia B') {
+        if (input?.value === company) {
           clearInterval(timer);
           resolve(true);
         } else if (++attempt >= 50) {
@@ -476,7 +559,19 @@ try {
   assert.equal(await second.evalPage('document.querySelector("input[name=password]").minLength'), 8);
   assert.equal((await second.post('/conta/senha', { current: password, password: changed.slice(0, 7) })).status, 400);
   assert.equal((await second.post('/conta/senha', { current: password, password: changed })).url, '/conta/sessoes');
-  assert.equal((await second.post('/sair', {})).url, '/entrar');
+  await second.visit('/conta/sessoes');
+  const previousSession = (await second.cookies()).find(cookie => cookie.name === cookies.session);
+  assert.ok(previousSession);
+  await second.evalPage(`(() => {
+    document.querySelector('.account-trigger').click();
+    document.querySelector('#platform-account form[action="/sair"] button').click();
+  })()`);
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (await second.evalPage('location.pathname') === '/entrar') break;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  assert.equal(await second.evalPage('location.pathname'), '/entrar');
+  assert.equal((await second.cookies()).some(cookie => cookie.name === cookies.session), false);
   assert.equal((await second.get('/api/esocial/consulta/empresas')).status, 401);
   const reset = secretFrom(await act({ action: 'reset', user: beta }));
   assert.ok(reset);

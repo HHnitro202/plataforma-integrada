@@ -1,8 +1,5 @@
-use super::{
-    admin_panel::{render, Section},
-    pages::escape,
-    Principal, Result, Service,
-};
+use super::{admin_panel::render, pages::escape, Principal, Result, Service};
+use crate::app_shell::{Screen, ShellSession};
 use crate::{auth::TransportMode, ingest_jobs};
 use axum::{
     extract::{Extension, State},
@@ -230,6 +227,7 @@ pub(super) async fn health_card(service: &Service, runtime: Option<&AdminRuntime
 pub(super) async fn health(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     runtime: Option<Extension<AdminRuntime>>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "users.manage").await?;
@@ -249,12 +247,13 @@ pub(super) async fn health(
         body.push_str("<p>Verificações de infraestrutura indisponíveis.</p>");
     }
     body.push_str(r#"<p><a href="/administracao/processamentos">Consultar fila visível</a> · <a href="/administracao/diagnostico">Abrir diagnóstico</a></p>"#);
-    Ok(render(&service, &who, Section::Health, "Saúde do sistema", &body).await)
+    Ok(render(&shell, Screen::Health, "Saúde do sistema", &body))
 }
 
 pub(super) async fn diagnostics(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     runtime: Option<Extension<AdminRuntime>>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "users.manage").await?;
@@ -268,12 +267,13 @@ pub(super) async fn diagnostics(
     } else {
         body.push_str("<p>Resumo indisponível.</p>");
     }
-    Ok(render(&service, &who, Section::Diagnostics, "Diagnóstico", &body).await)
+    Ok(render(&shell, Screen::Diagnostics, "Diagnóstico", &body))
 }
 
 pub(super) async fn settings(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
     runtime: Option<Extension<AdminRuntime>>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "users.manage").await?;
@@ -281,20 +281,19 @@ pub(super) async fn settings(
         .as_ref()
         .map_or("Desconhecido", |runtime| runtime.0.mode());
     let body=format!("<p>Os valores abaixo vêm da configuração do serviço. Alterações de implantação exigem reinício.</p><dl class=\"admin-key-values\"><dt>Transporte</dt><dd>{mode}</dd><dt>Prazo de inatividade da sessão</dt><dd>{} min</dd><dt>Prazo máximo da sessão</dt><dd>{} min</dd><dt>Credenciais, chaves e armazenamento</dt><dd>Gerenciados no servidor</dd></dl><p>Ajustes de usuários e permissões ficam nas respectivas seções administrativas.</p>",service.idle/60,service.absolute/60);
-    Ok(render(&service, &who, Section::Settings, "Configurações", &body).await)
+    Ok(render(&shell, Screen::Settings, "Configurações", &body))
 }
 
 pub(super) async fn help(
     State(service): State<Service>,
     Extension(who): Extension<Principal>,
+    Extension(shell): Extension<ShellSession>,
 ) -> Result<Html<String>> {
     who.global(&service.pool, "users.manage").await?;
     Ok(render(
-        &service,
-        &who,
-        Section::Help,
+        &shell,
+        Screen::AdminHelp,
         "Ajuda administrativa",
         include_str!("admin_help.html"),
-    )
-    .await)
+    ))
 }

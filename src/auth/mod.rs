@@ -154,6 +154,10 @@ pub struct Principal {
 }
 
 impl Principal {
+    pub(crate) fn must_change_password(&self) -> bool {
+        self.must_change_password
+    }
+
     pub async fn scope<'e>(
         &self,
         db: impl sqlx::PgExecutor<'e>,
@@ -249,6 +253,19 @@ impl Principal {
     pub fn owner(&self) -> (Uuid, Uuid) {
         (self.user_id, self.session_id)
     }
+}
+
+pub(crate) async fn authorize_screen(service: &Service, who: &Principal, path: &str) -> Result<()> {
+    policy::authorize(&service.pool, who, &axum::http::Method::GET, path).await
+}
+
+pub(crate) fn form_csrf(
+    service: &Service,
+    headers: &axum::http::HeaderMap,
+    who: &Principal,
+) -> Option<String> {
+    session::cookie(service, headers, session::Cookie::Csrf)
+        .filter(|value| session::csrf_matches(value, who))
 }
 
 async fn global<'e>(

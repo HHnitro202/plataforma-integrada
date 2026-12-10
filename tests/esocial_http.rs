@@ -294,7 +294,7 @@ async fn browser_api_accepts_only_local_same_origin_requests() {
 }
 
 #[tokio::test]
-async fn renders_import_page_in_the_existing_platform_layout() {
+async fn renders_operational_pages_with_the_shared_shell() {
     let options = LeptosOptions::builder().output_name("platform-web").build();
     let app = Router::new()
         .leptos_routes(&options, generate_route_list(App), {
@@ -309,7 +309,7 @@ async fn renders_import_page_in_the_existing_platform_layout() {
     for text in [
         "pt-BR",
         "Plataforma",
-        "Área do eSocial",
+        "Navegação principal",
         "Prévia de processamento do eSocial",
         "Processar arquivo",
         "Meu computador",
@@ -322,61 +322,28 @@ async fn renders_import_page_in_the_existing_platform_layout() {
         assert!(html.contains(text), "missing {text}");
     }
 
-    let sidebar = html
-        .split_once("<aside>")
-        .unwrap()
-        .1
-        .split_once("</aside>")
-        .unwrap()
-        .0;
-    for label in ["Visão geral", "Empresas", "Trabalhadores", "eSocial"] {
-        assert!(sidebar.contains(label), "missing {label} from the sidebar");
-    }
-    for operation in [
-        "/esocial/importacoes",
-        "/esocial/horas-extras/consulta",
-        "/esocial/pendencias",
-        "/esocial/previa",
-        "/departamento-pessoal/importar-trabalhadores",
-    ] {
-        assert!(
-            !sidebar.contains(operation),
-            "{operation} is in the main sidebar"
-        );
-    }
-    for route in [
-        "/esocial/importar",
-        "/esocial/importacoes",
-        "/esocial/pendencias",
-        "/esocial/horas-extras/consulta",
+    assert_eq!(html.matches("id=\"platform-navigation\"").count(), 1);
+    assert_eq!(html.matches("<main ").count(), 1);
+
+    // This SSR router has no authenticated request context. The Chromium
+    // suite checks the links and account menu populated by the real middleware.
+    for (route, heading) in [
+        ("/esocial/importar", "Importar eventos eSocial"),
+        ("/esocial/importacoes", "Histórico de importações"),
+        ("/esocial/pendencias", "Pendências do eSocial"),
+        ("/esocial/horas-extras/consulta", "Consulta de horas extras"),
+        (
+            "/departamento-pessoal/trabalhadores",
+            "Trabalhadores e vínculos",
+        ),
     ] {
         let response = app.clone().oneshot(get(route)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{route}");
         let html = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let html = std::str::from_utf8(&html).unwrap();
-        let tabs = html
-            .split_once("Área do eSocial")
-            .unwrap()
-            .1
-            .split_once("</nav>")
-            .unwrap()
-            .0;
-        for label in ["Importar", "Histórico", "Consultar", "Pendências"] {
-            assert!(tabs.contains(label), "missing {label} on {route}");
-        }
+        assert_eq!(html.matches("id=\"platform-navigation\"").count(), 1);
+        assert_eq!(html.matches("<main ").count(), 1);
+        assert!(html.contains(heading), "missing {heading} from {route}");
+        assert!(!html.contains("href=\"/administracao\""), "{route}");
     }
-    let response = app
-        .oneshot(get("/departamento-pessoal/trabalhadores"))
-        .await
-        .unwrap();
-    let html = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&html).unwrap();
-    let tabs = html
-        .split_once("Área de trabalhadores")
-        .unwrap()
-        .1
-        .split_once("</nav>")
-        .unwrap()
-        .0;
-    assert!(tabs.contains("Importar relação de trabalhadores"));
 }
