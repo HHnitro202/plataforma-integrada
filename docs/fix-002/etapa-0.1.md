@@ -1,6 +1,6 @@
 # FIX-002 — Etapa 0.1 · Plano de integração da base
 
-**Para aprovação.** Usar `fix-001-stage-1` em `001481b74e43987563b13dd212cbc5c37c6ed5d5` como ponto de partida da branch proposta `fix-002-base`, no worktree irmão `/home/dev/projects/platform-bootstrap-fix-002`. Integrar por assunto as alterações locais da Consulta e dos verificadores, preservando sua funcionalidade e a arquitetura do FIX-001. A integração termina com uma base conferida e um parecer de validação antes de E1. [Auditoria e decisões aprovadas na Etapa 0](etapa-0.md)
+**Aprovado para execução em desenvolvimento.** Usar `fix-001-stage-1` em `001481b74e43987563b13dd212cbc5c37c6ed5d5` como ponto de partida da branch proposta `fix-002-base`, no worktree irmão `/home/dev/projects/platform-bootstrap-fix-002`. Integrar por assunto as alterações locais da Consulta e dos verificadores, preservando sua funcionalidade e a arquitetura do FIX-001. A integração termina com uma base conferida e um parecer de validação antes de E1. [Auditoria e decisões aprovadas na Etapa 0](etapa-0.md)
 
 ## Estado observado
 
@@ -70,4 +70,4 @@ O critério de E1 em banco descartável será importar um ZIP **sintético** com
 
 Executados com sucesso: inventário dos worktrees e dos arquivos locais, ancestralidade, comparação das migrações existentes, checagem do tamanho/hash canônico e checagem de compatibilidade do patch sem aplicação. Os seis caminhos incompatíveis e as duas colisões estão registrados acima. **Não executados nesta etapa:** integração, compilação, testes, migrações e instalações. O espaço observado foi 104 GiB disponíveis, com 4% dos inodes em uso e 10 GiB de memória disponível. Os principais `target/` encontrados eram 5,8 GiB em `main` e 9,1 GiB no FIX-001. A inspeção encerrou sem novos bancos, serviços, worktrees ou artefatos de build.
 
-**Decisão pendente.** Aprovar a base `001481b` e o transporte seletivo para `fix-002-base`, com a matriz de validação acima. A etapa termina neste plano.
+**Autorização registrada.** O proprietário aprovou a base `001481b` e a integração seletiva em `fix-002-base` no worktree dedicado. Os resultados ficam no [relatório de integração](integracao.md). O início de E1 exige aprovação separada.
