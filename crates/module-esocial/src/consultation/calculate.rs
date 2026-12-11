@@ -342,7 +342,7 @@ impl NatureEvidence {
     }
 }
 
-fn rate(query: &Query) -> Option<Decimal> {
+pub fn effective_rate(query: &Query) -> Option<Decimal> {
     query
         .rate
         .or_else(|| query.reference_profile.then(|| Decimal::new(45, 3)))
@@ -772,7 +772,7 @@ fn report(
             employments: group.employments,
             months,
             rubrics,
-            percentage: percentage(totals.as_ref(), rate(query))?,
+            percentage: percentage(totals.as_ref(), effective_rate(query))?,
             average: totals
                 .as_ref()
                 .map(|figures| average(figures, divisor, partial))
@@ -856,7 +856,7 @@ fn report(
     Ok(CompleteReport {
         worker_lines,
         configured_rubrics,
-        rate: rate(query),
+        rate: effective_rate(query),
         summary: Report {
             company: input.company,
             company_periods: input.company_periods,
@@ -869,7 +869,7 @@ fn report(
             rubric_totals: totals_by_rubric,
             periods,
             columns,
-            percentage: percentage(totals.as_ref(), rate(query))?,
+            percentage: percentage(totals.as_ref(), effective_rate(query))?,
             average: totals
                 .as_ref()
                 .map(|figures| average(figures, divisor, provisional))

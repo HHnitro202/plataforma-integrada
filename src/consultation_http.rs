@@ -1,9 +1,12 @@
+mod presentation;
 mod repository;
 #[cfg(test)]
 mod workbook_check;
 
 use crate::{
     auth::{self, Principal},
+    consultation_period::{period_options, PeriodOptions},
+    consultation_view::{ConsultationInput, ReportView},
     esocial_http::loopback_browser_request,
 };
 use axum::{
@@ -15,7 +18,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{Months, NaiveDate};
-use module_esocial::{business::is_month, consultation::*};
+use module_esocial::{business::is_month, consultation::*, model::Decimal};
 use platform_core::identifier::{identifier_search_key, IdentifierKind};
 use sqlx::PgPool;
 use std::{collections::BTreeSet, sync::Arc};
@@ -33,6 +36,8 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
         .route("/api/esocial/consulta/empresas", get(companies))
         .route("/api/esocial/consulta/competencias", post(competences))
         .route(PATH, post(report))
+        .route("/api/esocial/consulta/periodos", post(period_choices))
+        .route("/api/esocial/consulta/tela", post(report_view))
         .route("/api/esocial/consulta/exportar/xlsx", post(export_xlsx))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .route_layer(middleware::from_fn(loopback_browser_request))
@@ -67,11 +72,29 @@ async fn competences(
     data: Result<Json<CompanyRequest>, JsonRejection>,
 ) -> Result<Json<Vec<String>>, Problem> {
     let Json(input) = data.map_err(Problem::json)?;
-    who.company(&service.pool, "payroll.read", input.company_id)
-        .await?;
     Ok(Json(
-        repository::competences(&service.pool, input.company_id).await?,
+        company_periods(&service, &who, input.company_id).await?,
     ))
+}
+
+async fn period_choices(
+    State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
+    data: Result<Json<CompanyRequest>, JsonRejection>,
+) -> Result<Json<PeriodOptions>, Problem> {
+    let Json(input) = data.map_err(Problem::json)?;
+    let months = company_periods(&service, &who, input.company_id).await?;
+    Ok(Json(period_options(&months)))
+}
+
+async fn company_periods(
+    service: &Service,
+    who: &Principal,
+    company_id: i64,
+) -> Result<Vec<String>, Problem> {
+    who.company(&service.pool, "payroll.read", company_id)
+        .await?;
+    Ok(repository::competences(&service.pool, company_id).await?)
 }
 
 async fn report(
@@ -79,7 +102,30 @@ async fn report(
     Extension(who): Extension<Principal>,
     data: Result<Json<Query>, JsonRejection>,
 ) -> Result<Json<Report>, Problem> {
-    let Json(mut query) = data.map_err(Problem::json)?;
+    let Json(query) = data.map_err(Problem::json)?;
+    Ok(Json(
+        load_report(&service, &who, query, |_, report| report).await?,
+    ))
+}
+
+async fn report_view(
+    State(service): State<Arc<Service>>,
+    Extension(who): Extension<Principal>,
+    data: Result<Json<ConsultationInput>, JsonRejection>,
+) -> Result<Json<ReportView>, Problem> {
+    let Json(input) = data.map_err(Problem::json)?;
+    let query = parse_input(input)?;
+    Ok(Json(
+        load_report(&service, &who, query, presentation::report).await?,
+    ))
+}
+
+async fn load_report<T: Send + 'static>(
+    service: &Service,
+    who: &Principal,
+    mut query: Query,
+    render: impl FnOnce(&Query, Report) -> T + Send + 'static,
+) -> Result<T, Problem> {
     who.company(&service.pool, "payroll.read", query.company_id)
         .await?;
     let periods = validate(&mut query)?;
@@ -109,19 +155,20 @@ async fn report(
             detail.more_sources = worker_data.more_sources;
             detail.original_items = worker_data.original_items;
         }
-        Ok::<_, Problem>(result)
+        Ok::<_, Problem>(render(&query, result))
     })
     .await
     .map_err(|_| Problem::unavailable())??;
-    Ok(Json(result))
+    Ok(result)
 }
 
 async fn export_xlsx(
     State(service): State<Arc<Service>>,
     Extension(who): Extension<Principal>,
-    data: Result<Json<Query>, JsonRejection>,
+    data: Result<Json<ConsultationInput>, JsonRejection>,
 ) -> Result<Response, Problem> {
-    let Json(mut query) = data.map_err(Problem::json)?;
+    let Json(input) = data.map_err(Problem::json)?;
+    let mut query = parse_input(input)?;
     who.company(&service.pool, "payroll.export", query.company_id)
         .await?;
     query.page = 1;
@@ -199,6 +246,33 @@ async fn export_xlsx(
         bytes,
     )
         .into_response())
+}
+
+fn parse_input(input: ConsultationInput) -> Result<Query, Problem> {
+    let ConsultationInput {
+        mut query,
+        percentage_input,
+    } = input;
+    if let Some(text) = percentage_input {
+        let invalid = || Problem::input("Informe um percentual de zero a 100%.");
+        if text.len() > 24 || query.rate.is_some() {
+            return Err(invalid());
+        }
+        let text = text.trim();
+        if !text.is_empty() {
+            let percentage = Decimal::from_str_exact(&text.replace(',', "."))
+                .map_err(|_| invalid())?
+                .normalize();
+            if percentage.is_sign_negative() || percentage > 100.into() {
+                return Err(invalid());
+            }
+            query.rate = Some(
+                Decimal::try_from_i128_with_scale(percentage.mantissa(), percentage.scale() + 2)
+                    .map_err(|_| invalid())?,
+            );
+        }
+    }
+    Ok(query)
 }
 
 fn validate(query: &mut Query) -> Result<Vec<String>, Problem> {
@@ -347,5 +421,64 @@ impl From<auth::Error> for Problem {
             }
             _ => Self::unavailable(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_browser_percentage_on_the_server_and_preserves_fraction_api() {
+        let browser = |text: &str| ConsultationInput {
+            query: Query::default(),
+            percentage_input: Some(text.into()),
+        };
+        assert_eq!(
+            parse_input(browser("4,5")).unwrap().rate,
+            Some(Decimal::new(45, 3))
+        );
+        assert_eq!(parse_input(browser("0")).unwrap().rate, Some(Decimal::ZERO));
+        assert_eq!(
+            parse_input(browser("100")).unwrap().rate,
+            Some(Decimal::ONE)
+        );
+        assert_eq!(parse_input(browser(" ")).unwrap().rate, None);
+        for text in [
+            "100,01",
+            "-0,01",
+            "4,5%",
+            "4,5.1",
+            "1234567890123456789012345",
+        ] {
+            assert!(parse_input(browser(text)).is_err());
+        }
+        let mut api = ConsultationInput {
+            query: Query {
+                rate: Some(Decimal::new(27, 3)),
+                ..Query::default()
+            },
+            percentage_input: None,
+        };
+        assert_eq!(parse_input(api.clone()).unwrap().rate, api.query.rate);
+        api.percentage_input = Some("4,5".into());
+        assert!(parse_input(api).is_err());
+    }
+
+    #[test]
+    fn keeps_wire_rate_and_applies_the_effective_reference_rate() {
+        let mut query = Query {
+            company_id: 1,
+            first: "2028-01".into(),
+            last: "2028-09".into(),
+            reference_profile: true,
+            ..Query::default()
+        };
+        validate(&mut query).unwrap();
+        assert_eq!(query.rate, None);
+        assert_eq!(effective_rate(&query), Some(Decimal::new(45, 3)));
+        query.rate = Some(Decimal::ZERO);
+        validate(&mut query).unwrap();
+        assert_eq!(effective_rate(&query), Some(Decimal::ZERO));
     }
 }

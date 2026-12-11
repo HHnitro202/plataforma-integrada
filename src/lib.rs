@@ -12,6 +12,7 @@ mod consultation_export;
 pub mod consultation_http;
 mod consultation_page;
 mod consultation_period;
+mod consultation_view;
 #[cfg(feature = "ssr")]
 pub mod db;
 mod esocial;

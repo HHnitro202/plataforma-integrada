@@ -3,13 +3,13 @@
 /// Longest inclusive interval accepted by a consultation.
 pub(crate) const MAX_MONTHS: usize = 60;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PeriodOptions {
     pub competence_count: usize,
     pub presets: Vec<PeriodPreset>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PeriodPreset {
     pub label: String,
     pub first: String,
@@ -17,10 +17,6 @@ pub(crate) struct PeriodPreset {
 }
 
 /// Offer choices for the available competences. Nothing is selected on the user's behalf.
-#[cfg_attr(
-    not(all(feature = "hydrate", target_arch = "wasm32")),
-    allow(dead_code)
-)]
 pub(crate) fn period_options(months: &[String]) -> PeriodOptions {
     // The repository returns unique effective competences in chronological order.
     let mut presets = months

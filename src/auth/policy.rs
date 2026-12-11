@@ -38,6 +38,8 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
         "/esocial/horas-extras/consulta"
         | "/api/esocial/consulta/empresas"
         | "/api/esocial/consulta/competencias"
+        | "/api/esocial/consulta/periodos"
+        | "/api/esocial/consulta/tela"
         | "/api/esocial/consulta" => "payroll.read",
         "/api/esocial/consulta/exportar/xlsx" => "payroll.export",
         "/esocial/rubricas" | "/esocial/rubricas/modelo.csv" => {
