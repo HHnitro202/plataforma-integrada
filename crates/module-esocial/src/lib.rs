@@ -25,6 +25,8 @@ pub mod rubrics;
 pub mod business;
 #[cfg(feature = "processing")]
 pub mod cadastral;
+#[cfg(feature = "processing")]
+pub mod payroll_averages;
 
 #[cfg(all(test, feature = "processing"))]
 #[path = "../../../tests/support/remuneration.rs"]

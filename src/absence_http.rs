@@ -1,5 +1,5 @@
 //! Company-scoped documentary evidence, independent of payroll calculation.
-mod repository;
+pub(crate) mod repository;
 
 use crate::{auth::Principal, esocial_http::loopback_browser_request};
 use axum::{
@@ -8,7 +8,8 @@ use axum::{
     routing::get,
     Extension, Json, Router,
 };
-use chrono::{Months, NaiveDate};
+use chrono::NaiveDate;
+use module_esocial::payroll_averages::{CalculationWindow, CalendarMonth};
 use serde::Deserialize;
 use sqlx::PgPool;
 
@@ -34,20 +35,21 @@ async fn evidence(
     who.company(&pool, "payroll.read", filter.empresa).await?;
     let first = NaiveDate::parse_from_str(&format!("{}-01", filter.competencia), "%Y-%m-%d")
         .ok()
-        .filter(|date| date.format("%Y-%m").to_string() == filter.competencia)
+        .filter(|date| {
+            CalculationWindow::supported_date(*date)
+                && date.format("%Y-%m").to_string() == filter.competencia
+        })
         .ok_or(crate::auth::Error::Input)?;
-    let next = first
-        .checked_add_months(Months::new(1))
-        .ok_or(crate::auth::Error::Input)?;
-    let row = repository::load(
-        &pool,
+    let mut conn = pool.acquire().await?;
+    let rows = repository::load(
+        &mut conn,
         filter.empresa,
         filter.vinculo,
-        &filter.competencia,
-        first,
-        next,
+        &[CalendarMonth::containing(first)],
     )
-    .await?
-    .ok_or(crate::auth::Error::Denied)?;
-    Ok(Json(row))
+    .await?;
+    rows.into_iter()
+        .next()
+        .map(Json)
+        .ok_or(crate::auth::Error::Denied)
 }

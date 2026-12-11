@@ -35,7 +35,8 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
         "/departamento-pessoal/importar-trabalhadores" | "/api/registry/files" => {
             return who.global(db, "people.identity").await
         }
-        "/api/esocial/afastamentos/evidencia"
+        "/api/esocial/medias/periodos"
+        | "/api/esocial/afastamentos/evidencia"
         | "/esocial/horas-extras/consulta"
         | "/api/esocial/consulta/empresas"
         | "/api/esocial/consulta/competencias"
