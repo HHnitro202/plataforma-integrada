@@ -264,6 +264,27 @@ impl Archive {
         Ok(())
     }
 
+    /// Bounded retained-source locators for an explicitly requested diagnostic.
+    pub(super) fn worker_context(&self, cpf: &str, periods: &[String]) -> Vec<String> {
+        self.effective
+            .iter()
+            .filter_map(|hash| {
+                let event = &self.sources[hash];
+                let header = &event.declaration.header;
+                (header.kind == Kind::Remuneration
+                    && header.assessment.as_deref() == Some("1")
+                    && header.cpf.as_deref() == Some(cpf)
+                    && header
+                        .competence
+                        .as_ref()
+                        .is_some_and(|period| periods.contains(period)))
+                .then_some(event)
+            })
+            .take(8)
+            .map(Event::source)
+            .collect()
+    }
+
     /// Effective monthly items of the selected competences.
     pub(super) fn items(&self, periods: &[String]) -> Vec<Remuneration> {
         let mut remuneration = Vec::new();
@@ -354,3 +375,6 @@ fn compare_fields(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

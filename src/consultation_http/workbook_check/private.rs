@@ -32,9 +32,15 @@ fn archive(spec: &Spec) -> Result<Archive> {
     Ok(archive)
 }
 
+fn verbose() -> bool {
+    std::env::var("ESOCIAL_REFERENCE_VERBOSE").as_deref() == Ok("1")
+}
+
 fn finish(stage: &str, findings: Findings) -> Result<()> {
-    for difference in findings.differences.iter().take(200) {
-        eprintln!("{stage} · {difference}");
+    if verbose() {
+        for difference in findings.differences.iter().take(200) {
+            eprintln!("{stage} · {difference}");
+        }
     }
     println!(
         "{stage}: {} differences, {} inputs and {} formulas with binary residue.",
@@ -109,19 +115,10 @@ async fn private_publication_matches_the_source() -> Result<()> {
             .await
             .map_err(|_| anyhow::anyhow!("Cannot read the published consultation"))?;
         let mut published = Model::build(&spec, &dataset.remuneration, &mut findings)?;
-        ensure!(
-            published.raw == source.raw,
-            "Published figures differ from the source"
-        );
-        for (cpf, worker) in &source.workers {
-            let found = published.workers.get(cpf);
-            ensure!(
-                found
-                    .is_some_and(|found| found.events == worker.events
-                        && found.matriculas == worker.matriculas),
-                "Published workers differ from the source"
-            );
+        if published.raw != source.raw {
+            findings.fail("Published figures differ from the source");
         }
+        compare_worker_evidence(&source, &published, &archive, &periods, &mut findings);
         let mut names = BTreeMap::new();
         for item in &dataset.remuneration {
             let name = item.name.clone();
@@ -158,4 +155,41 @@ async fn private_publication_matches_the_source() -> Result<()> {
         finish(&format!("Publication {name}"), findings)?;
     }
     Ok(())
+}
+
+fn compare_worker_evidence(
+    source: &Model,
+    published: &Model,
+    archive: &Archive,
+    periods: &[String],
+    findings: &mut Findings,
+) {
+    for (cpf, worker) in &source.workers {
+        let actual = published
+            .workers
+            .get(cpf)
+            .map(|found| (&found.events, &found.matriculas));
+        let expected = Some((&worker.events, &worker.matriculas));
+        if actual != expected {
+            let place = format!("Published worker {cpf}");
+            findings.equal(&place, &expected, &actual);
+            if verbose() {
+                for location in archive.worker_context(cpf, periods) {
+                    eprintln!("{place} · {location}");
+                }
+            }
+        }
+    }
+}
+
+/// Runs the same independent validators as the explicit entry points.
+#[tokio::test]
+#[ignore = "Requires private inputs and a read-only database unless using an export"]
+async fn compare_private_reference_workbook() -> Result<()> {
+    private_reference_matches_the_source()?;
+    if std::env::var_os("ESOCIAL_EXPORTED_XLSX").is_some() {
+        private_export_matches_the_source()
+    } else {
+        private_publication_matches_the_source().await
+    }
 }

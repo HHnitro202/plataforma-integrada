@@ -98,6 +98,7 @@ async function browser() {
     async call(path, body, csrf) {
       return request(path, { method: 'POST', body, json: true, csrf });
     },
+    download: (path, body) => request(path, { method: 'POST', body, json: true, binary: true }),
     async get(path) { return request(path, { method: 'GET' }); },
     close: () => rpc('Target.disposeBrowserContext', { browserContextId }),
   };
@@ -112,6 +113,7 @@ async function browser() {
       const body = options.method === 'POST'
         ? (options.json ? JSON.stringify(options.body) : new URLSearchParams(options.body)) : undefined;
       const response = await fetch(${JSON.stringify(path)}, { method: options.method, headers, body });
+      if (options.binary) return {status:response.status, bytes:[...new Uint8Array(await response.arrayBuffer())]};
       return { status: response.status, url: new URL(response.url).pathname,
         text: await response.text(), cache: response.headers.get('cache-control') };
     })()`);
@@ -175,6 +177,16 @@ async function captureStageOne(page, name, path) {
 }
 
 try {
+  if (process.env.FIX002_CONSULTATION) {
+    assert.match(socketDir, /^\/tmp\//);
+    const { consultation } = await import('./test-fix002-consultation.mjs');
+    await consultation({mode:process.env.FIX002_CONSULTATION,dir:process.env.FIX002_EVIDENCE,
+      first,second,db,enrollment:bootstrap,login,redeem,secretFrom,transaction});
+    await first.close();
+    await second.close();
+    socket.close();
+    process.exit(0);
+  }
   if (process.env.IDENTITY_TEST_STAGE2 === '1') {
     const { stage2 } = await import('./test-stage2-onboarding.mjs');
     const observe = await browser();

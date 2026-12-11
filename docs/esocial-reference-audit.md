@@ -134,3 +134,12 @@ The test works on temporary copies. It removes every stored result and confirms 
 - Amounts are accepted as declared to eSocial. The validator does not recalculate payroll.
 - Rubric selection, the divisor and the rate are business decisions stated in the specification.
 - Excel itself is not run.
+
+
+## Consultation applied in the browser
+
+Pick the authorized company, then choose a year under **Período disponível** or enter both competences. **Todo o histórico** remains an explicit choice. The results and XLSX follow the applied query until another calculation succeeds. Editing the visible draft does not replace that query. The browser sends the typed percentage to the server. Use `4,5` for a 4.5% addition. Existing clients can still send `rate: "0.045"` as a fraction. Sending both forms is invalid. A zero is an explicit rate. The reference profile applies its default when the request leaves the rate unspecified.
+
+A missing rubric on a covered month can display zero, a declaration can carry an explicit zero and an absent source can leave the month without figures. Keep the coverage column when interpreting the XLSX. The diagnostic distinguishes exact XML/PostgreSQL decimals from spreadsheet representation. The modular reference validator checks the wide rubric totals against the same independent model used by the long-form export validator.
+
+For a combined invocation use `scripts/run-one.sh compare_private_reference_workbook`. It requires the explicit specification and archive used by the modular validators, including the approved query, company mode and numeric expectations. With `ESOCIAL_EXPORTED_XLSX` and `ESOCIAL_EXPECTED_VARIANT` it verifies both workbooks without a database. Without an exported workbook it uses the published-rows comparison. Select company or reference mode through the specification, not by overriding its expected criteria. The two individual workbook commands remain available. Set `ESOCIAL_REFERENCE_VERBOSE=1` only when directing the resulting worker-specific diagnostics to a private file. Without it, the combined comparison reports counts and a pass/fail outcome.

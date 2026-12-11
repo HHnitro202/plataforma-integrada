@@ -385,6 +385,8 @@ Historical consultation starts with all current employment statuses. Use **Filtr
 
 Use **Exportar XLSX** on a result to download all workers matching its applied filters. The export reads a fresh, read-only database snapshot and records the interval, coverage, exact submitted filters, and generation time in **Leia-me**. Original values and quantities remain numeric, identifier cells remain text, and **Rubricas** controls the worksheet formulas. **Percentual** uses the accumulated monetary value. A worker worksheet's **Cobertura** column identifies zero-filled rows and missing source data. The export runs on the server and builds the attachment in memory. Keep downloaded files under the ignored `fixtures/` directory when using them for local comparisons.
 
+See [Auditing an eSocial overtime reference workbook](docs/esocial-reference-audit.md) for the exact-decimal and workbook comparisons against retained XML/ZIP, PostgreSQL, and the exported consultation.
+
 Run the normal verification of a checkout, including the synthetic workbook validator and its mutation tests, with fictional data and no database:
 
 ```bash
