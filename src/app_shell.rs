@@ -10,6 +10,7 @@ pub(crate) enum Screen {
     Workers,
     RegistryImport,
     Consultation,
+    PayrollAverages,
     History,
     Pending,
     Rubrics,
@@ -46,6 +47,7 @@ enum Area {
 impl Screen {
     const ESOCIAL: &[Self] = &[
         Self::Consultation,
+        Self::PayrollAverages,
         Self::History,
         Self::Pending,
         Self::Rubrics,
@@ -75,7 +77,9 @@ impl Screen {
     pub(crate) fn company_area(self) -> Option<CompanyArea> {
         match self {
             Self::Companies | Self::Workers => Some(CompanyArea::Registry),
-            Self::Consultation | Self::Rubrics => Some(CompanyArea::Payroll),
+            Self::Consultation | Self::PayrollAverages | Self::Rubrics => {
+                Some(CompanyArea::Payroll)
+            }
             Self::Pending => Some(CompanyArea::Pending),
             _ => None,
         }
@@ -113,6 +117,7 @@ impl Screen {
                 Area::Workers,
             ),
             Consultation => ("/esocial/horas-extras/consulta", "Consultar", Area::Esocial),
+            PayrollAverages => ("/esocial/medias", "Médias da folha", Area::Esocial),
             History => ("/esocial/importacoes", "Histórico", Area::Esocial),
             Pending => ("/esocial/pendencias", "Pendências", Area::Esocial),
             Rubrics => ("/esocial/rubricas", "Rubricas", Area::Esocial),

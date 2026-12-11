@@ -1,0 +1,432 @@
+#![cfg(feature = "ssr")]
+
+#[allow(dead_code)]
+#[path = "support/identity.rs"]
+mod identity;
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use module_esocial::payroll_review::{Decision, Divisor, Draft, Purpose, Save, Window, POLICY};
+use serde_json::{json, Value};
+use sqlx::{postgres::PgConnectOptions, PgPool};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PREVIEW: &str = "/api/esocial/medias/conferir";
+const SAVE: &str = "/api/esocial/medias/revisao";
+
+async fn connect(var: &str) -> PgPool {
+    let options: PgConnectOptions = std::env::var(var).unwrap().parse().unwrap();
+    assert_eq!(options.get_database(), Some("payroll_e3_test"));
+    sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+async fn request(
+    app: &Router,
+    path: &str,
+    body: Option<Value>,
+    cookie: Option<&str>,
+) -> (StatusCode, Value) {
+    let method = if body.is_some() {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let mut request = Request::builder()
+        .uri(path)
+        .method(method)
+        .header("host", "localhost")
+        .header("x-esocial-request", "1")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            request
+                .body(body.map_or(Body::empty(), |value| Body::from(value.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let status = response.status();
+    let value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 3_000_000).await.unwrap()).unwrap();
+    (status, value)
+}
+
+fn window() -> Window {
+    Window {
+        empresa: 1,
+        finalidade: Purpose::ConferenciaFerias,
+        referencia: "2025-05-05".into(),
+        inicio_calculo: "2025-04-20".into(),
+        fim_calculo: "2026-04-19".into(),
+    }
+}
+
+async fn preview(app: &Router, window: Window, ids: &[(i64, Option<&Draft>)]) -> Value {
+    let (status, payload) = request(
+        app, PREVIEW, Some(json!({
+            "janela":window,
+            "vinculos":ids.iter().map(|(link, draft)| json!({"vinculo":link,"rascunho":draft})).collect::<Vec<_>>(),
+        })),None,
+    ).await;
+    assert_eq!(status, 200, "{payload}");
+    payload
+}
+
+fn choose(first: &[&str], method: Divisor) -> Draft {
+    Draft {
+        divisor: method,
+        competencias: first
+            .iter()
+            .map(|month| (month.to_string(), Decision::Incluir))
+            .collect(),
+    }
+}
+
+async fn calculate(app: &Router) -> Draft {
+    let response = preview(app, window(), &[(1, None), (2, None), (4, None)]).await;
+    let link = &response["vinculos"][0];
+    assert_eq!(link["periodos"]["aquisitivo"]["inicio"], "2024-04-20");
+    assert_eq!(link["periodos"]["gozo"]["fim"], "2025-06-03");
+    let initial = &link["calculo"];
+    let months = initial["competencias"].as_array().unwrap();
+    assert_eq!(months.len(), 13);
+    assert_eq!(
+        months
+            .iter()
+            .map(|m| m["dias_na_janela"].as_u64().unwrap())
+            .sum::<u64>(),
+        365
+    );
+    assert_eq!(months[1]["dias_ferias"], 27);
+    assert_eq!(months[2]["dias_ferias"], 3);
+    assert!(months.iter().all(|month| month["candidata"] == true));
+    assert_eq!(initial["divisor"], "0");
+    assert_eq!(initial["media_valor"], Value::Null);
+    let labels = months
+        .iter()
+        .map(|month| month["competencia"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let mut draft = choose(&labels, Divisor::Elegiveis);
+    let all = preview(app, window(), &[(1, Some(&draft))]).await;
+    assert_eq!(all["vinculos"][0]["calculo"]["numerador_valor"], "1200");
+    assert_eq!(all["vinculos"][0]["calculo"]["divisor"], "13");
+
+    draft
+        .competencias
+        .insert("2026-04".into(), Decision::Excluir);
+    let partner = choose(&["2025-05", "2025-06"], Divisor::Elegiveis);
+    let pending = choose(&["2025-05"], Divisor::Elegiveis);
+    let response = preview(
+        app,
+        window(),
+        &[(1, Some(&draft)), (2, Some(&partner)), (4, Some(&pending))],
+    )
+    .await;
+    let reduced = &response["vinculos"][0]["calculo"];
+    assert_eq!(reduced["incluidas"], 12);
+    assert_eq!(reduced["divisor"], "12");
+    assert_eq!(reduced["numerador_valor"], "1100");
+    assert_eq!(reduced["numerador_horas"], "22");
+    assert_eq!(
+        reduced["competencias"][4]["cobertura"],
+        "valor_zero_explicito"
+    );
+    assert_eq!(reduced["competencias"][4]["ocorrencia"], "Sem ocorrência");
+    assert_eq!(response["vinculos"][1]["calculo"]["divisor"], "2");
+    assert_eq!(response["vinculos"][1]["calculo"]["media_valor"], "90");
+    assert_eq!(
+        response["vinculos"][2]["calculo"]["media_valor"],
+        Value::Null
+    );
+    assert_eq!(
+        response["vinculos"][2]["calculo"]["competencias"][1]["rubricas_pendentes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut edited = draft.clone();
+    edited.divisor = Divisor::Ocorrencias;
+    let occurrence = preview(app, window(), &[(1, Some(&edited))]).await;
+    assert_eq!(occurrence["vinculos"][0]["calculo"]["divisor"], "11");
+    assert_eq!(occurrence["vinculos"][0]["calculo"]["media_valor"], "100");
+    edited.divisor = Divisor::Fixo(10u32.into());
+    let fixed = preview(app, window(), &[(1, Some(&edited))]).await;
+    assert_eq!(fixed["vinculos"][0]["calculo"]["divisor"], "10");
+    assert_eq!(fixed["vinculos"][0]["calculo"]["media_valor"], "110");
+
+    let missing = preview(
+        app,
+        Window {
+            inicio_calculo: "2025-03-01".into(),
+            fim_calculo: "2025-03-31".into(),
+            ..window()
+        },
+        &[(1, Some(&choose(&["2025-03"], Divisor::Fixo(1u32.into()))))],
+    )
+    .await;
+    assert_eq!(
+        missing["vinculos"][0]["calculo"]["competencias"][0]["cobertura"],
+        "sem_informacao_da_competencia"
+    );
+    assert_eq!(
+        missing["vinculos"][0]["calculo"]["media_valor"],
+        Value::Null
+    );
+    draft
+}
+
+async fn list_and_scope(app: &Router) {
+    let url = "/api/esocial/medias/vinculos?empresa=1&pagina=";
+    let (status, page1) = request(app, &format!("{url}0"), None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(page1["vinculos"].as_array().unwrap().len(), 25);
+    assert_eq!(page1["mais"], true);
+    let (_, page2) = request(app, &format!("{url}1"), None, None).await;
+    let ids = [page1, page2]
+        .into_iter()
+        .flat_map(|page| page["vinculos"].as_array().unwrap().clone())
+        .map(|row| row["vinculo"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 38);
+    let selection = ids.into_iter().map(|id| (id, None)).collect::<Vec<_>>();
+    assert_eq!(
+        preview(app, window(), &selection).await["vinculos"]
+            .as_array()
+            .unwrap()
+            .len(),
+        38
+    );
+    assert_eq!(
+        preview(
+            app,
+            Window {
+                empresa: 3,
+                ..window()
+            },
+            &[]
+        )
+        .await["vinculos"],
+        json!([])
+    );
+    let (status, _) = request(
+        app,
+        PREVIEW,
+        Some(json!({"janela":window(),"vinculos":[{"vinculo":3}]})),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+}
+
+fn save_body(link: i64, version: i64, state: Draft, reason: &str) -> Value {
+    serde_json::to_value(Save {
+        janela: window(),
+        vinculo: link,
+        versao: version,
+        estado: state,
+        justificativa: reason.into(),
+    })
+    .unwrap()
+}
+
+async fn race(owner: &PgPool, app: &Router, draft: Draft) {
+    let mut alternate = draft.clone();
+    alternate.divisor = Divisor::Fixo(12u32.into());
+    let (left, right) = tokio::join!(
+        request(
+            app,
+            SAVE,
+            Some(save_body(1, 0, draft, "Conferência A")),
+            None
+        ),
+        request(
+            app,
+            SAVE,
+            Some(save_body(1, 0, alternate, "Conferência B")),
+            Some(identity::OTHER_COOKIE)
+        ),
+    );
+    let mut codes = [left.0, right.0];
+    codes.sort_unstable();
+    assert_eq!(codes, [200, 409]);
+    let first = if left.0 == 200 { left.1 } else { right.1 };
+    let response = preview(app, window(), &[(1, None), (2, None)]).await;
+    assert_eq!(response["vinculos"][0]["revisao"], first);
+    assert_eq!(response["vinculos"][1]["revisao"]["versao"], 0);
+    let persisted: (String, Value, Value, Uuid) = sqlx::query_as(
+        "SELECT policy,previous_state,next_state,author_id FROM esocial.payroll_average_revisions WHERE version=1",
+    ).fetch_one(owner).await.unwrap();
+    assert_eq!(persisted.0, POLICY);
+    assert_eq!(persisted.1["competencias"], json!({}));
+    assert_eq!(persisted.2, first["estado"]);
+    assert_eq!(
+        persisted.3,
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM auth.users WHERE login='fictional.admin'")
+            .fetch_one(owner)
+            .await
+            .unwrap()
+    );
+    let mut next: Draft = serde_json::from_value(first["estado"].clone()).unwrap();
+    next.divisor = Divisor::Fixo(8u32.into());
+    assert_eq!(
+        request(
+            app,
+            SAVE,
+            Some(save_body(1, 1, next.clone(), "Divisor revisado")),
+            None
+        )
+        .await
+        .0,
+        200
+    );
+    let (before, after): (Value, Value) = sqlx::query_as(
+        "SELECT previous_state,next_state FROM esocial.payroll_average_revisions WHERE version=2",
+    )
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(before, first["estado"]);
+    assert_eq!(after, serde_json::to_value(next).unwrap());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit.events WHERE action='payroll_average_review'"
+        )
+        .fetch_one(owner)
+        .await
+        .unwrap(),
+        2
+    );
+}
+
+async fn revoke_during_save(owner: &PgPool, app: &Router) {
+    let user: Uuid = sqlx::query_scalar("SELECT id FROM auth.users WHERE login='fictional.admin'")
+        .fetch_one(owner)
+        .await
+        .unwrap();
+    let mut revocation = owner.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *revocation)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,18745))")
+        .bind(user)
+        .execute(&mut *revocation)
+        .await
+        .unwrap();
+    let candidate = app.clone();
+    let pending = tokio::spawn(async move {
+        request(
+            &candidate,
+            SAVE,
+            Some(save_body(
+                2,
+                0,
+                choose(&["2025-05"], Divisor::Elegiveis),
+                "Permissão revogada",
+            )),
+            None,
+        )
+        .await
+    });
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE usename='platform_app' AND $1=ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(blocker)
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "a gravação não chegou à guarda"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sqlx::query("DELETE FROM auth.global_roles WHERE user_id=$1")
+        .bind(user)
+        .execute(&mut *revocation)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auth.company_roles SET role='viewer' WHERE user_id=$1")
+        .bind(user)
+        .execute(&mut *revocation)
+        .await
+        .unwrap();
+    revocation.commit().await.unwrap();
+    assert_eq!(pending.await.unwrap().0, 403);
+    let reader = preview(app, window(), &[(2, None)]).await;
+    assert_eq!(reader["pode_salvar"], false);
+    assert_eq!(reader["vinculos"][0]["revisao"]["versao"], 0);
+    assert_eq!(
+        request(
+            app,
+            SAVE,
+            Some(save_body(
+                2,
+                0,
+                choose(&["2025-05"], Divisor::Elegiveis),
+                "Leitor"
+            )),
+            None
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        request(
+            app,
+            PREVIEW,
+            Some(json!({"janela":window(),"vinculos":[]})),
+            Some("invalid=1")
+        )
+        .await
+        .0,
+        401
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the migrated disposable payroll_e3_test database"]
+async fn review_calculates_by_link_and_preserves_audit_across_conflicts_and_revocation() {
+    let owner = connect("E3_TEST_OWNER").await;
+    let web = connect("E3_TEST_WEB").await;
+    sqlx::raw_sql(include_str!("support/payroll_e3.sql"))
+        .execute(&owner)
+        .await
+        .unwrap();
+    identity::seed(&owner, false).await;
+    let app = identity::secured(
+        platform_web::payroll_workspace::routes(web.clone()),
+        web.clone(),
+    );
+    let draft = calculate(&app).await;
+    list_and_scope(&app).await;
+    race(&owner, &app, draft).await;
+    revoke_during_save(&owner, &app).await;
+    assert!(
+        sqlx::query("UPDATE esocial.payroll_average_revisions SET reason='proibido'")
+            .execute(&web)
+            .await
+            .is_err()
+    );
+}

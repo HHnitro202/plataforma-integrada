@@ -2,7 +2,7 @@ WITH target AS (
     SELECT r.id, r.company_id, r.matricula, p.cpf
     FROM esocial.employment_relationships r
     JOIN core.people p ON p.id=r.person_id
-    WHERE r.company_id=$1 AND r.id=$2 AND NOT r.cadastral_inactive
+    WHERE r.company_id=$1 AND r.id=ANY($2) AND NOT r.cadastral_inactive
 ), months AS (
     SELECT * FROM unnest($3::text[], $4::date[], $5::date[]) m(competence, starts_on, ends_on)
 ), employer_events AS (
@@ -18,7 +18,8 @@ WITH target AS (
     JOIN employer_events a USING(xml_hash)
     WHERE e.period_kind='monthly' AND e.period=a.competence
 ), absence_documents AS (
-    SELECT coalesce(nullif(e.evidence #>> '{absence,start}', '')::date,
+    SELECT t.id AS relationship_id,
+           coalesce(nullif(e.evidence #>> '{absence,start}', '')::date,
                     nullif(e.evidence #>> '{absence,end}', '')::date) AS first_on,
            nullif(e.evidence #>> '{absence,end}', '')::date AS last_on
     FROM esocial.cadastral_events e
@@ -30,7 +31,7 @@ WITH target AS (
       AND (d.state IN ('pending','conflict') OR EXISTS (
           SELECT FROM esocial.cadastral_issues issue WHERE issue.xml_hash=e.xml_hash))
 )
-SELECT jsonb_build_object(
+SELECT t.id, jsonb_build_object(
     'competencia',m.competence,
     'remuneracao',CASE
         WHEN EXISTS (SELECT FROM items i WHERE i.competence=m.competence AND i.relationship_id=t.id AND i.amount<>0)
@@ -64,6 +65,6 @@ SELECT jsonb_build_object(
           AND b.cpf=t.cpf AND b.evidence->>'matricula'=t.matricula
     ),'[]'::jsonb),
     'afastamento_a_revisar',EXISTS (SELECT FROM absence_documents d
-        WHERE (d.first_on IS NULL OR d.first_on<=m.ends_on)
+        WHERE d.relationship_id=t.id AND (d.first_on IS NULL OR d.first_on<=m.ends_on)
           AND (d.last_on IS NULL OR d.last_on>=m.starts_on))
-) FROM target t CROSS JOIN months m ORDER BY m.starts_on
+) FROM target t CROSS JOIN months m ORDER BY t.id,m.starts_on

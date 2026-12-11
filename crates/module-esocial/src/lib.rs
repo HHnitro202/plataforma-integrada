@@ -1,6 +1,7 @@
 //! Stateless eSocial processing and its shared data model.
 pub mod consultation;
 pub mod model;
+pub mod payroll_review;
 
 #[cfg(feature = "processing")]
 mod archive;

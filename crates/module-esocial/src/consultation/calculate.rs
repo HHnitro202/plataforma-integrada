@@ -117,7 +117,7 @@ fn matches_worker(query: &Query, cpf: &str, name: Option<&str>, matricula: Optio
                 .is_some_and(|matricula| matricula.to_lowercase().contains(&query.matricula)))
 }
 
-struct Rules<'a> {
+pub(crate) struct Rules<'a> {
     rules: BTreeMap<&'a RubricKey, Vec<&'a Rule>>,
     overrides: BTreeMap<&'a RubricKey, &'a Inclusion>,
     reference: bool,
@@ -125,7 +125,7 @@ struct Rules<'a> {
 }
 
 impl<'a> Rules<'a> {
-    fn new(query: &'a Query, available: &'a [Rule], periods: &'a [String]) -> Self {
+    pub(crate) fn new(query: &'a Query, available: &'a [Rule], periods: &'a [String]) -> Self {
         let mut rules = BTreeMap::<_, Vec<_>>::new();
         for rule in available {
             rules.entry(&rule.key).or_default().push(rule);
@@ -155,6 +155,18 @@ impl<'a> Rules<'a> {
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn assess_observed(
+        &self,
+        key: &RubricKey,
+        period: &str,
+        codes: BTreeSet<String>,
+        missing: bool,
+    ) -> (Rubric, Option<RubricReview>) {
+        let (rubric, review, _) =
+            self.assess(key, period, Some(&NatureEvidence { codes, missing }));
+        (rubric, review)
     }
 
     fn observed_key(&self, line: &Remuneration) -> Option<RubricKey> {

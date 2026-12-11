@@ -628,3 +628,33 @@ small.rubric-note { display: block; }
 .working-company-picker ul { max-height: 16rem; overflow: auto; }
 .working-company-picker .payroll-actions { margin: 0 0 .65rem; }
 .context-fields { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+
+/* Conferência de médias da folha */
+.averages-page h2 { font-size: 1.2rem; }
+.averages-page h3 { font-size: 1.05rem; }
+.averages-page fieldset { min-inline-size: 0; }
+.averages-page fieldset legend { padding-inline: .35rem; font-weight: 650; color: #233b53; }
+.averages-fields .payroll-fields { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.averages-selection { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; align-items: start; }
+.averages-selection h3 { margin-block-start: 0; }
+.averages-link-list { margin: .65rem 0; padding: 0; max-block-size: 19rem; overflow: auto; list-style: none; }
+.averages-link-list li { display: flex; justify-content: space-between; gap: .7rem; align-items: center; padding: .4rem 0; border-top: 1px solid var(--line); }
+.averages-link-list small, .averages-coverage small { display: block; color: var(--muted); }
+.averages-page .averages-results { min-width: 41rem; }
+.averages-page .averages-months { min-width: 59rem; }
+.averages-months tbody td.averages-coverage, .averages-months tbody td:has(.averages-rubrics) { white-space: normal; }
+.averages-months td.averages-coverage { text-align: left; min-width: 12rem; }
+.averages-page details summary { cursor: pointer; color: #234f78; }
+.averages-rubrics { margin-top: .35rem; min-width: 9rem; }
+.averages-rubrics ul { text-align: left; padding-inline-start: 1rem; }
+.averages-periods { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.averages-periods dd { font-size: .95rem; }
+.averages-method, .averages-save { margin-top: 1rem; }
+.averages-means { display: flex; gap: .75rem 1.5rem; flex-wrap: wrap; }
+.averages-means p { margin: .2rem 0 .75rem; }
+@media (max-width: 1100px) {
+  .averages-fields .payroll-fields, .averages-periods { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 600px) {
+  .averages-fields .payroll-fields, .averages-selection, .averages-periods { grid-template-columns: minmax(0,1fr); }
+}

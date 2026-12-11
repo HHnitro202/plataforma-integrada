@@ -2,8 +2,8 @@
 mod eligibility;
 mod periods;
 
-pub use eligibility::{CompetenceReview, ReviewPolicy};
-pub use periods::{CalculationWindow, CalendarMonth, DateRange, VacationSuggestion};
+pub use eligibility::{CompetenceReview, Eligibility, ReviewPolicy};
+pub use periods::{CalculationWindow, CalendarMonth, DateRange, EndSource, VacationSuggestion};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};

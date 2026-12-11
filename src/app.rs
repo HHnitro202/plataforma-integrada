@@ -77,6 +77,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/esocial/previa") view=crate::esocial::ImportPage/>
                     <Route path=path!("/esocial/importacoes") view=crate::ingest_page::ImportHistoryPage/>
                     <Route path=path!("/esocial/pendencias") view=crate::pending_page::PendingPage/>
+                    <Route path=path!("/esocial/medias") view=crate::payroll_workspace_page::PayrollWorkspace/>
                     <Route path=path!("/esocial/horas-extras/consulta") view=crate::consultation_page::ConsultationPage/>
                     <Route path=path!("/esocial/rubricas") view=crate::rubric_page::RubricPage/>
                     <Route path=path!("/empresas") view=crate::registry::Companies/>

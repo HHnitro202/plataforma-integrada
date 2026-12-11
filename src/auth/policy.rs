@@ -35,7 +35,11 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
         "/departamento-pessoal/importar-trabalhadores" | "/api/registry/files" => {
             return who.global(db, "people.identity").await
         }
-        "/api/esocial/medias/periodos"
+        "/api/esocial/medias/revisao" => crate::payroll_workspace::SAVE_PERMISSION,
+        "/esocial/medias"
+        | "/api/esocial/medias/vinculos"
+        | "/api/esocial/medias/conferir"
+        | "/api/esocial/medias/periodos"
         | "/api/esocial/afastamentos/evidencia"
         | "/esocial/horas-extras/consulta"
         | "/api/esocial/consulta/empresas"

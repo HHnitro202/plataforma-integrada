@@ -3,7 +3,7 @@ use crate::model::Decimal;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "processing")]
-mod calculate;
+pub(crate) mod calculate;
 #[cfg(feature = "processing")]
 pub use calculate::*;
 

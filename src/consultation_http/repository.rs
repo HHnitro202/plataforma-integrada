@@ -303,7 +303,7 @@ struct AssignedMonth {
     profile: Option<String>,
 }
 
-async fn reporting_rules(
+pub(crate) async fn reporting_rules(
     conn: &mut PgConnection,
     query: &Query,
     periods: &[String],

@@ -1,5 +1,5 @@
 mod presentation;
-mod repository;
+pub(crate) mod repository;
 #[cfg(test)]
 mod workbook_check;
 

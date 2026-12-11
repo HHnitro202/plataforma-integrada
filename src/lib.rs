@@ -23,6 +23,9 @@ pub mod esocial_http;
 #[cfg(feature = "ssr")]
 pub mod payroll_averages_http;
 #[cfg(feature = "ssr")]
+pub mod payroll_workspace;
+mod payroll_workspace_page;
+#[cfg(feature = "ssr")]
 pub mod pending_http;
 mod pending_page;
 mod registry;
