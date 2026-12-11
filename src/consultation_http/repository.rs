@@ -67,22 +67,6 @@ struct Registered {
     status: String,
 }
 
-#[derive(FromRow)]
-struct Item {
-    cpf: String,
-    name: Option<String>,
-    relationship_id: Option<i64>,
-    source_group: Option<String>,
-    matricula: Option<String>,
-    period: String,
-    code: String,
-    rubric_table: String,
-    quantity: Option<Decimal>,
-    amount: Decimal,
-    missing_quantity: bool,
-    nature_groups: sqlx::types::Json<Vec<Vec<String>>>,
-}
-
 #[derive(Default)]
 pub(super) struct WorkerDetailData {
     pub sources: Vec<Source>,
@@ -186,25 +170,17 @@ async fn reporting_snapshot(
             .map(|r| r.id)
             .collect()
     });
-    let items = sqlx::query_as::<_, Item>(
-        "SELECT e.cpf,p.name,e.relationship_id,e.matricula,e.period,e.code,e.rubric_table,
-         CASE WHEN e.matricula IS NULL AND e.relationship_id IS NULL THEN e.xml_hash||':'||e.declaration_group END AS source_group,
-         sum(e.quantity) AS quantity,sum(e.amount) AS amount,bool_or(e.quantity IS NULL) AS missing_quantity,
-         jsonb_agg(DISTINCT e.natures) AS nature_groups
-         FROM esocial.effective_remuneration e LEFT JOIN core.people p ON p.id=e.person_id
-         WHERE e.company_id=$1 AND e.assessment='1' AND e.period_kind='monthly'
-         AND e.competence BETWEEN $2 AND $3 AND e.period BETWEEN $2 AND $3
-         AND ($4='' OR strpos(e.cpf,$4)>0) AND ($5='' OR strpos(lower(p.name),$5)>0)
-         AND ($6='' OR strpos(lower(e.matricula),$6)>0)
-         AND ($7::bigint[] IS NULL OR e.relationship_id=ANY($7))
-         GROUP BY e.cpf,p.name,e.relationship_id,e.matricula,e.period,e.code,e.rubric_table,source_group
-         LIMIT $8",
-    ).bind(query.company_id).bind(&query.first).bind(&query.last).bind(&query.cpf)
-        .bind(&query.name).bind(&query.matricula).bind(&eligible).bind(MAX_ITEMS + 1)
-        .fetch_all(&mut *tx).await?;
-    if items.len() as i64 > MAX_ITEMS {
-        return Err(Problem::too_large());
-    }
+    let items = super::movements::load(
+        &mut tx,
+        query.company_id,
+        &query.first,
+        &query.last,
+        super::movements::Scope::Historical {
+            query,
+            eligible: eligible.as_deref(),
+        },
+    )
+    .await?;
     let (rules, catalogs) = if query.reference_profile {
         (Vec::new(), Vec::new())
     } else {
@@ -257,24 +233,7 @@ async fn reporting_snapshot(
                     },
                 })
                 .collect(),
-            remuneration: items
-                .into_iter()
-                .map(|row| Remuneration {
-                    cpf: row.cpf,
-                    name: row.name,
-                    relationship: row.relationship_id,
-                    source_group: row.source_group,
-                    matricula: row.matricula,
-                    period: row.period,
-                    code: row.code,
-                    table: row.rubric_table,
-                    quantity: row.quantity,
-                    amount: row.amount,
-                    missing_quantity: row.missing_quantity,
-                    nature_missing: row.nature_groups.iter().any(Vec::is_empty),
-                    natures: row.nature_groups.0.into_iter().flatten().collect(),
-                })
-                .collect(),
+            remuneration: items.into_iter().map(|line| line.remuneration).collect(),
             rules,
             pending: pending
                 .into_iter()

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    consultation::{calculate::Rules, Query, RubricKey, Rule},
+    consultation::{calculate::Rules, Figures, Query, RubricKey, Rule},
     payroll::add,
 };
 use anyhow::Result;
@@ -18,6 +18,7 @@ pub struct DocumentedMonth {
     pub explicacao: String,
 }
 
+#[derive(Serialize)]
 pub struct PayrollLine {
     pub competencia: String,
     pub code: String,
@@ -29,17 +30,17 @@ pub struct PayrollLine {
     pub missing_quantity: bool,
     pub natures: BTreeSet<String>,
     pub missing_nature: bool,
+    pub source_signature: Option<String>,
 }
 
 #[derive(Default)]
 struct Amounts {
     present: bool,
-    value: Decimal,
-    hours: Decimal,
+    figures: Figures,
+    rubrics: Vec<RubricLine>,
     known_value: bool,
     known_hours: bool,
     movement: bool,
-    missing_hours: bool,
     pending: BTreeSet<String>,
 }
 
@@ -50,8 +51,24 @@ impl Amounts {
             code: line.code,
             table: Some(line.table),
         };
-        let (rubric, reason) =
+        let (rubric, reason, effective_key, rule) =
             rules.assess_observed(&key, &line.competencia, line.natures, line.missing_nature);
+        let figures = Figures::selected(line.amount, line.quantity, line.missing_quantity, &rubric);
+        let known_value = reason.is_none() && rubric.include_value;
+        let known_hours = reason.is_none() && rubric.count_hours && line.quantity.is_some();
+        self.rubrics.push(RubricLine {
+            rubrica: key.clone(),
+            regra: effective_key,
+            descricao: rubric.description,
+            valor_publicado: line.amount,
+            quantidade_publicada: line.quantity,
+            valor_conhecido: known_value.then_some(figures.value),
+            horas_conhecidas: known_hours.then_some(figures.hours),
+            quantidade_incompleta: figures.incomplete_hours,
+            excecao_empresarial: rule.is_some_and(|rule| rule.company_exception),
+            vigencia: rule.and_then(|rule| rule.provenance.clone()),
+            pendencia: reason,
+        });
         if let Some(reason) = reason {
             self.pending.insert(format!(
                 "{} · {} · {}",
@@ -61,29 +78,22 @@ impl Amounts {
             ));
             return Ok(());
         }
-        if rubric.include_value {
-            self.known_value = true;
-            self.value = add(self.value, line.amount)?;
-            self.movement |= line.has_value_movement;
-        }
-        if rubric.count_hours {
-            self.known_hours |= line.quantity.is_some();
-            self.hours = add(self.hours, line.quantity.unwrap_or_default())?;
-            self.movement |= line.has_quantity_movement;
-            self.missing_hours |= line.missing_quantity;
-        }
-        Ok(())
+        self.known_value |= known_value;
+        self.known_hours |= known_hours;
+        self.movement |= (rubric.include_value && line.has_value_movement)
+            || (rubric.count_hours && line.has_quantity_movement);
+        self.figures.accumulate(&figures)
     }
 
     fn metric(&self, hours: bool, coverage: &str) -> (Option<Decimal>, FinancialState) {
         use FinancialState::*;
         let (known, value) = if hours {
-            (self.known_hours, self.hours)
+            (self.known_hours, self.figures.hours)
         } else {
-            (self.known_value, self.value)
+            (self.known_value, self.figures.value)
         };
         let uncertain = !self.pending.is_empty()
-            || (hours && self.missing_hours)
+            || (hours && self.figures.incomplete_hours)
             || coverage == "evidencia_insuficiente_ou_conflitante";
         match (known, uncertain) {
             (true, true) => (Some(value), Parcial),
@@ -101,7 +111,7 @@ impl Amounts {
     fn occurrence(&self, payroll_known: bool) -> &'static str {
         if self.movement {
             "Com ocorrência"
-        } else if self.missing_hours || !self.pending.is_empty() || !payroll_known {
+        } else if self.figures.incomplete_hours || !self.pending.is_empty() || !payroll_known {
             "Indeterminada"
         } else {
             "Sem ocorrência"
@@ -133,7 +143,7 @@ pub fn review(
     let mut displayed = Vec::with_capacity(months.len());
     for month in months {
         let decision = draft.competencias.get(&month.competencia).copied();
-        let amount = amounts.remove(&month.competencia).unwrap_or_default();
+        let mut amount = amounts.remove(&month.competencia).unwrap_or_default();
         let known_payroll = matches!(
             month.cobertura.as_str(),
             "remuneracao_existente" | "valor_zero_explicito"
@@ -144,6 +154,9 @@ pub fn review(
         let occurrence = amount.occurrence(known_payroll);
         let (valor, estado_valor) = amount.metric(false, &month.cobertura);
         let (horas, estado_horas) = amount.metric(true, &month.cobertura);
+        amount
+            .rubrics
+            .sort_unstable_by(|left, right| left.rubrica.cmp(&right.rubrica));
         displayed.push(Month {
             competencia: month.competencia,
             dias_na_janela: month.dias_na_janela,
@@ -161,6 +174,7 @@ pub fn review(
             estado_horas,
             ocorrencia: occurrence.into(),
             rubricas_pendentes: amount.pending.into_iter().collect(),
+            rubricas: amount.rubrics,
         });
     }
 
@@ -185,11 +199,11 @@ impl Totals {
         self.included += 1;
         self.eligible += u32::from(month.candidata);
         self.occurrences += u32::from(amount.movement);
-        self.value = add(self.value, amount.value)?;
-        self.hours = add(self.hours, amount.hours)?;
+        self.value = add(self.value, amount.figures.value)?;
+        self.hours = add(self.hours, amount.figures.hours)?;
         self.missing_evidence |= !month.candidata || !amount.present;
-        self.missing_hours |= amount.missing_hours;
-        self.uncertain_occurrences |= amount.missing_hours && !amount.movement;
+        self.missing_hours |= amount.figures.incomplete_hours;
+        self.uncertain_occurrences |= amount.figures.incomplete_hours && !amount.movement;
         self.pending |= !amount.pending.is_empty();
         Ok(())
     }
@@ -275,6 +289,7 @@ mod tests {
             missing_quantity: false,
             natures: BTreeSet::from(["1003".into()]),
             missing_nature: false,
+            source_signature: None,
         }
     }
 
@@ -291,6 +306,7 @@ mod tests {
             count_hours: Some(true),
             company_exception: true,
             nature: None,
+            provenance: None,
         }
     }
 

@@ -166,6 +166,7 @@ pub(super) fn report(spec: &Spec, query: &Query) -> Result<CompleteReport> {
             count_hours: Some(rubric.count_hours),
             company_exception: false,
             nature: Some(nature(&rubric.code).into()),
+            provenance: None,
         })
         .collect();
     let input = Dataset {

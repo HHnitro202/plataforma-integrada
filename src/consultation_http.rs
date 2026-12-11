@@ -1,4 +1,5 @@
 pub(crate) mod configuration;
+pub(crate) mod movements;
 mod presentation;
 pub(crate) mod repository;
 #[cfg(test)]
@@ -388,6 +389,10 @@ impl Problem {
     fn too_large() -> Self {
         Self::input("O resultado excede o limite da consulta. Reduza o intervalo ou use filtros mais específicos.")
     }
+    pub(crate) fn is_capacity(&self) -> bool {
+        self.1 == Self::too_large().1
+    }
+
     fn json(error: JsonRejection) -> Self {
         Self(
             error.status(),

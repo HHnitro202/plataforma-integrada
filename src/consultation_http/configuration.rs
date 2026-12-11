@@ -1,5 +1,7 @@
 use super::Problem;
-use module_esocial::consultation::{AppliedCatalog, AppliedMonth, RubricKey, Rule, RuleSelection};
+use module_esocial::consultation::{
+    AppliedCatalog, AppliedMonth, RubricKey, Rule, RuleProvenance, RuleSelection,
+};
 use sqlx::{FromRow, PgConnection};
 
 #[derive(FromRow)]
@@ -13,6 +15,10 @@ struct RuleRow {
     count_hours: Option<bool>,
     company_exception: bool,
     nature: Option<String>,
+    definition_id: Option<i64>,
+    definition_revision: Option<i32>,
+    valid_first: String,
+    valid_last: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -121,7 +127,9 @@ pub(crate) async fn load(
         .fetch_all(&mut *conn).await?;
     let mut rows = sqlx::query_as::<_, RuleRow>(
        r#"SELECT code,rubric_table AS "table",effective_from AS "first",effective_until AS "last",
-            description,include_value,count_hours,true AS company_exception,NULL::text AS nature
+            description,include_value,count_hours,true AS company_exception,NULL::text AS nature,
+            NULL::bigint AS definition_id,NULL::integer AS definition_revision,
+            effective_from AS valid_first,effective_until AS valid_last
           FROM esocial.overtime_reporting_rules
           WHERE company_id=$1 AND effective_from<=$2 AND (effective_until IS NULL OR effective_until >= $3)
           LIMIT 5001"#).bind(company).bind(last).bind(first).fetch_all(&mut *conn).await?;
@@ -134,7 +142,8 @@ pub(crate) async fn load(
         let profiles: Vec<_> = assignments.iter().map(|m| m.profile_id).collect();
         rows.extend(sqlx::query_as::<_, RuleRow>(
             r#"SELECT d.code,d."table",m.period AS "first",m.period AS "last",d.description,
-                     r.include_value,r.count_hours,false AS company_exception,d.nature
+                     r.include_value,r.count_hours,false AS company_exception,d.nature,
+                     d.id AS definition_id,d.revision AS definition_revision,d."first" AS valid_first,d."last" AS valid_last
                FROM unnest($1::text[],$2::bigint[],$3::bigint[]) m(period,catalog,profile)
                JOIN core.rubric_definitions d ON d.catalog_id=m.catalog AND d.active
                  AND m.period BETWEEN d."first" AND coalesce(d."last",'9999-12')
@@ -160,6 +169,12 @@ pub(crate) async fn load(
                 count_hours: row.count_hours,
                 company_exception: row.company_exception,
                 nature: row.nature,
+                provenance: Some(RuleProvenance {
+                    definition_id: row.definition_id,
+                    definition_revision: row.definition_revision,
+                    first: row.valid_first,
+                    last: row.valid_last,
+                }),
             })
             .collect(),
         assignments,

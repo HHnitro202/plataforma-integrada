@@ -133,6 +133,46 @@ async fn explicit_configuration(owner: &PgPool, app: &Router) {
         .unwrap();
 }
 
+async fn monthly_composition_matches_historical_link(app: &Router) {
+    let configuration = json!({"catalog_id":1,"profile_id":1});
+    let (status, review) = request(
+        app,
+        PREVIEW,
+        Some(json!({
+            "janela":window(), "configuracao":configuration, "vinculos":[{"vinculo":1}]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{review}");
+    let (status, historical) = request(
+        app,
+        "/api/esocial/consulta",
+        Some(json!({
+            "company_id":1, "catalog_id":1, "profile_id":1,
+            "first":"2025-04", "last":"2026-04", "group":"relationship",
+            "matricula":"E3-A", "worker":{"cpf":"00000000001","contract":{"registered":1}}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{historical}");
+    let months = review["vinculos"][0]["calculo"]["competencias"]
+        .as_array()
+        .unwrap();
+    let lines = historical["detail"]["lines"].as_array().unwrap();
+    assert_eq!(months.len(), 13);
+    assert_eq!(lines.len(), 13);
+    for (month, old) in months.iter().zip(lines) {
+        let new = &month["rubricas"][0];
+        assert_eq!(month["competencia"], old["period"]);
+        assert_eq!(new["rubrica"], old["rubric"]);
+        assert_eq!(new["valor_conhecido"], old["figures"]["value"]);
+        assert_eq!(new["horas_conhecidas"], old["figures"]["hours"]);
+        assert_eq!(new["vigencia"]["first"], "2024-01");
+    }
+}
+
 fn choose(first: &[&str], method: Divisor) -> Draft {
     Draft {
         divisor: method,
@@ -465,10 +505,12 @@ async fn review_calculates_by_link_and_preserves_audit_across_conflicts_and_revo
         .unwrap();
     identity::seed(&owner, false).await;
     let app = identity::secured(
-        platform_web::payroll_workspace::routes(web.clone()),
+        platform_web::payroll_workspace::routes(web.clone())
+            .merge(platform_web::consultation_http::routes(web.clone())),
         web.clone(),
     );
     explicit_configuration(&owner, &app).await;
+    monthly_composition_matches_historical_link(&app).await;
     let draft = calculate(&app).await;
     list_and_scope(&app).await;
     race(&owner, &app, draft).await;

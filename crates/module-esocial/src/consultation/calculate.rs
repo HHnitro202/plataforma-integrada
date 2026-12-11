@@ -26,6 +26,7 @@ pub struct Remuneration {
     pub nature_missing: bool,
 }
 
+#[derive(Serialize)]
 pub struct Rule {
     pub key: RubricKey,
     pub first: String,
@@ -35,6 +36,7 @@ pub struct Rule {
     pub count_hours: Option<bool>,
     pub company_exception: bool,
     pub nature: Option<String>,
+    pub provenance: Option<RuleProvenance>,
 }
 
 pub struct Pending {
@@ -81,7 +83,20 @@ struct Group {
 }
 
 impl Figures {
-    fn accumulate(&mut self, other: &Self) -> Result<()> {
+    pub(crate) fn selected(
+        amount: Decimal,
+        quantity: Option<Decimal>,
+        missing_quantity: bool,
+        flags: &Rubric,
+    ) -> Self {
+        Self {
+            hours: included(quantity.unwrap_or_default(), flags.count_hours),
+            value: included(amount, flags.include_value),
+            incomplete_hours: flags.count_hours && missing_quantity,
+        }
+    }
+
+    pub(crate) fn accumulate(&mut self, other: &Self) -> Result<()> {
         self.value = add(self.value, other.value)?;
         self.hours = add(self.hours, other.hours)?;
         self.incomplete_hours |= other.incomplete_hours;
@@ -163,10 +178,8 @@ impl<'a> Rules<'a> {
         period: &str,
         codes: BTreeSet<String>,
         missing: bool,
-    ) -> (Rubric, Option<RubricReview>) {
-        let (rubric, review, _) =
-            self.assess(key, period, Some(&NatureEvidence { codes, missing }));
-        (rubric, review)
+    ) -> (Rubric, Option<RubricReview>, RubricKey, Option<&'a Rule>) {
+        self.assess(key, period, Some(&NatureEvidence { codes, missing }))
     }
 
     fn observed_key(&self, line: &Remuneration) -> Option<RubricKey> {
@@ -188,7 +201,7 @@ impl<'a> Rules<'a> {
         key: &RubricKey,
         period: &str,
         evidence: Option<&NatureEvidence>,
-    ) -> (Rubric, Option<RubricReview>, RubricKey) {
+    ) -> (Rubric, Option<RubricReview>, RubricKey, Option<&'a Rule>) {
         let wildcard = RubricKey {
             code: key.code.clone(),
             table: None,
@@ -318,6 +331,7 @@ impl<'a> Rules<'a> {
             } else {
                 matching.map_or_else(|| key.clone(), |rule| rule.key.clone())
             },
+            matching,
         )
     }
 }
@@ -572,7 +586,7 @@ fn report(
         let month = group.months.entry(row.period.clone()).or_default();
         let Some(rubric) = rubric else { continue };
         let key = (rubric.clone(), row.period.clone());
-        let (flags, reason, effective_rule) = observed_flags
+        let (flags, reason, effective_rule, _) = observed_flags
             .entry(key.clone())
             .or_insert_with(|| rules.assess(&rubric, &row.period, evidence.get(&key)));
         if let Some(reason) = reason {
@@ -584,11 +598,7 @@ fn report(
         if in_scope {
             columns.insert(rubric.clone());
         }
-        let figures = Figures {
-            hours: included(row.quantity.unwrap_or_default(), flags.count_hours),
-            value: included(row.amount, flags.include_value),
-            incomplete_hours: flags.count_hours && row.missing_quantity,
-        };
+        let figures = Figures::selected(row.amount, row.quantity, row.missing_quantity, flags);
         month.accumulate(&figures)?;
         if in_scope {
             group
@@ -857,7 +867,7 @@ fn report(
                 let rubrics = configured_keys(&rules, period)
                     .iter()
                     .filter_map(|key| {
-                        let (rubric, _, effective_key) = rules.assess(key, period, None);
+                        let (rubric, _, effective_key, _) = rules.assess(key, period, None);
                         (&effective_key == key).then_some(rubric)
                     })
                     .collect();
@@ -1307,6 +1317,7 @@ mod tests {
             count_hours: Some(count_hours),
             company_exception: false,
             nature: Some("1003".into()),
+            provenance: None,
         })
         .collect();
         for (code, nature) in [

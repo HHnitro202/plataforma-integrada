@@ -1,6 +1,6 @@
 //! Payroll averages review contract, shared by the engine and its interface.
 use crate::{
-    consultation::{AppliedMonth, RuleSelection},
+    consultation::{AppliedMonth, RubricKey, RubricReview, RuleProvenance, RuleSelection},
     model::Decimal,
 };
 use serde::{Deserialize, Serialize};
@@ -173,6 +173,21 @@ pub enum FinancialState {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RubricLine {
+    pub rubrica: RubricKey,
+    pub regra: RubricKey,
+    pub descricao: String,
+    pub valor_publicado: Decimal,
+    pub quantidade_publicada: Option<Decimal>,
+    pub valor_conhecido: Option<Decimal>,
+    pub horas_conhecidas: Option<Decimal>,
+    pub quantidade_incompleta: bool,
+    pub excecao_empresarial: bool,
+    pub vigencia: Option<RuleProvenance>,
+    pub pendencia: Option<RubricReview>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Month {
     pub competencia: String,
     pub dias_na_janela: u32,
@@ -190,6 +205,8 @@ pub struct Month {
     pub estado_horas: FinancialState,
     pub ocorrencia: String,
     pub rubricas_pendentes: Vec<String>,
+    #[serde(default)]
+    pub rubricas: Vec<RubricLine>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

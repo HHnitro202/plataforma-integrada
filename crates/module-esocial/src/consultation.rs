@@ -160,6 +160,14 @@ pub struct AppliedMonth {
     pub atribuicao_fim: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RuleProvenance {
+    pub definition_id: Option<i64>,
+    pub definition_revision: Option<i32>,
+    pub first: String,
+    pub last: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AppliedCatalog {
     pub catalog_id: i64,

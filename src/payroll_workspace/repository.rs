@@ -2,15 +2,13 @@ use super::{revisions, Problem, Scope, Search, SAVE_PERMISSION};
 use crate::{absence_http, auth::Principal, consultation_http};
 use chrono::NaiveDate;
 use module_esocial::{
-    consultation::MAX_ITEMS,
-    model::Decimal,
     payroll_averages::{self, Eligibility, Employment, EndSource, MonthEvidence, ReviewPolicy},
     payroll_review::{
         self, AbsencePeriod, Batch, Choices, DocumentedMonth, LinkChoice, LinkReview, PayrollLine,
         Period, Periods, Selection, PAGE_SIZE,
     },
 };
-use sqlx::{types::Json, FromRow, PgConnection, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 use std::collections::BTreeMap;
 
 pub(super) async fn choices(pool: &PgPool, search: Search) -> Result<Choices, Problem> {
@@ -96,7 +94,7 @@ pub(super) async fn consult(
         evidence.entry(link).or_default().push(row);
     }
     let mut saved = revisions::latest(&mut tx, scope, ids).await?;
-    let mut movements = payroll_lines(&mut tx, company, ids, &scope.labels).await?;
+    let mut movements = payroll_lines(&mut tx, scope, ids).await?;
     let config = configuration(&mut tx, scope).await?;
     let applied = config.months();
     tx.commit().await?;
@@ -236,52 +234,48 @@ fn documented(
     (periods, months)
 }
 
-#[derive(FromRow)]
-struct Line {
-    id: i64,
-    competencia: String,
-    code: String,
-    rubric_table: String,
-    amount: Decimal,
-    quantity: Option<Decimal>,
-    has_value_movement: bool,
-    has_quantity_movement: bool,
-    missing_quantity: bool,
-    nature_groups: Json<Vec<Vec<String>>>,
-}
-
-async fn payroll_lines(
+pub(super) async fn payroll_lines(
     conn: &mut PgConnection,
-    company: i64,
+    scope: &Scope,
     ids: &[i64],
-    periods: &[String],
 ) -> Result<BTreeMap<i64, Vec<PayrollLine>>, Problem> {
-    let rows = sqlx::query_as::<_, Line>(
-        "SELECT relationship_id AS id,competence AS competencia,code,rubric_table,
-                sum(amount) AS amount,sum(quantity) AS quantity,
-                bool_or(amount<>0) AS has_value_movement,coalesce(bool_or(quantity<>0),false) AS has_quantity_movement,
-                bool_or(quantity IS NULL) AS missing_quantity,jsonb_agg(DISTINCT natures) AS nature_groups
-         FROM esocial.effective_remuneration
-         WHERE company_id=$1 AND relationship_id=ANY($2) AND environment='1'
-           AND assessment='1' AND period_kind='monthly' AND period=competence AND competence=ANY($3)
-         GROUP BY relationship_id,competence,code,rubric_table LIMIT $4",
-    ).bind(company).bind(ids).bind(periods).bind(MAX_ITEMS + 1).fetch_all(conn).await?;
-    if rows.len() as i64 > MAX_ITEMS {
-        return Err(Problem::Capacity);
-    }
-    let mut output = BTreeMap::<_, Vec<_>>::new();
+    use consultation_http::movements;
+    let (first, last) = scope
+        .labels
+        .first()
+        .zip(scope.labels.last())
+        .ok_or(Problem::Input)?;
+    let rows = movements::load(
+        conn,
+        scope.window.empresa,
+        first,
+        last,
+        movements::Scope::ByRelationship(ids),
+    )
+    .await
+    .map_err(|error| {
+        if error.is_capacity() {
+            Problem::Capacity
+        } else {
+            crate::auth::Error::Unavailable.into()
+        }
+    })?;
+    let mut output = BTreeMap::<i64, Vec<PayrollLine>>::new();
     for row in rows {
-        output.entry(row.id).or_default().push(PayrollLine {
-            competencia: row.competencia,
-            code: row.code,
-            table: row.rubric_table,
-            amount: row.amount,
-            quantity: row.quantity,
-            has_value_movement: row.has_value_movement,
-            has_quantity_movement: row.has_quantity_movement,
-            missing_quantity: row.missing_quantity,
-            missing_nature: row.nature_groups.iter().any(Vec::is_empty),
-            natures: row.nature_groups.0.into_iter().flatten().collect(),
+        let data = row.remuneration;
+        let id = data.relationship.ok_or(Problem::Calculation)?;
+        output.entry(id).or_default().push(PayrollLine {
+            competencia: data.period,
+            code: data.code,
+            table: data.table,
+            amount: data.amount,
+            quantity: data.quantity,
+            has_value_movement: row.value_movement,
+            has_quantity_movement: row.quantity_movement,
+            missing_quantity: data.missing_quantity,
+            natures: data.natures,
+            missing_nature: data.nature_missing,
+            source_signature: row.source_signature,
         });
     }
     Ok(output)

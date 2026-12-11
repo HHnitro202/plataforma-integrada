@@ -58,6 +58,7 @@ fn payroll() -> Result<(Query, CompleteReport)> {
             count_hours: Some(hours),
             company_exception: false,
             nature: Some("1003".into()),
+            provenance: None,
         }
     };
     let query = Query {
