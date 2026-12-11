@@ -335,10 +335,13 @@ fn identical(left: &Definition, right: &Definition) -> bool {
         && left.active == right.active
 }
 
+pub(crate) const CONFIGURATION_LOCK: i64 = 1804411831;
+
 async fn write_tx(pool: &PgPool, who: &Principal) -> Result<Transaction<'static, Postgres>> {
     let mut tx = auth::transaction::begin(pool).await?;
     who.guard(&mut tx, None).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(1804411831)")
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(CONFIGURATION_LOCK)
         .execute(&mut *tx)
         .await?;
     who.global_tx(&mut tx, "rubrics.manage").await?;

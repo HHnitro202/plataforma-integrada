@@ -9,7 +9,9 @@ use axum::{
     http::{header, Method, Request, StatusCode},
     Router,
 };
-use module_esocial::payroll_review::{Decision, Divisor, Draft, Purpose, Save, Window, POLICY};
+use module_esocial::payroll_review::{
+    Confirmation, Decision, Divisor, Draft, Purpose, Save, Window, POLICY,
+};
 use serde_json::{json, Value};
 use sqlx::{postgres::PgConnectOptions, PgPool};
 use tower::ServiceExt;
@@ -321,9 +323,17 @@ async fn list_and_scope(app: &Router) {
     assert_eq!(status, 403);
 }
 
-fn save_body(link: i64, version: i64, state: Draft, reason: &str) -> Value {
+fn save_body(
+    link: i64,
+    version: i64,
+    state: Draft,
+    reason: &str,
+    confirmation: Option<Confirmation>,
+) -> Value {
     serde_json::to_value(Save {
         janela: window(),
+        configuracao: Default::default(),
+        confirmacao: confirmation,
         vinculo: link,
         versao: version,
         estado: state,
@@ -332,22 +342,27 @@ fn save_body(link: i64, version: i64, state: Draft, reason: &str) -> Value {
     .unwrap()
 }
 
+async fn confirmed_save(
+    app: &Router,
+    link: i64,
+    version: i64,
+    draft: Draft,
+    reason: &str,
+) -> Value {
+    let preview = preview(app, window(), &[(link, Some(&draft))]).await;
+    let confirmation =
+        serde_json::from_value(preview["vinculos"][0]["confirmacao"].clone()).unwrap();
+    save_body(link, version, draft, reason, Some(confirmation))
+}
+
 async fn race(owner: &PgPool, app: &Router, draft: Draft) {
     let mut alternate = draft.clone();
     alternate.divisor = Divisor::Fixo(12u32.into());
+    let first_draft = confirmed_save(app, 1, 0, draft, "Conferência A").await;
+    let second_draft = confirmed_save(app, 1, 0, alternate, "Conferência B").await;
     let (left, right) = tokio::join!(
-        request(
-            app,
-            SAVE,
-            Some(save_body(1, 0, draft, "Conferência A")),
-            None
-        ),
-        request(
-            app,
-            SAVE,
-            Some(save_body(1, 0, alternate, "Conferência B")),
-            Some(identity::OTHER_COOKIE)
-        ),
+        request(app, SAVE, Some(first_draft), None),
+        request(app, SAVE, Some(second_draft), Some(identity::OTHER_COOKIE)),
     );
     let mut codes = [left.0, right.0];
     codes.sort_unstable();
@@ -375,7 +390,7 @@ async fn race(owner: &PgPool, app: &Router, draft: Draft) {
         request(
             app,
             SAVE,
-            Some(save_body(1, 1, next.clone(), "Divisor revisado")),
+            Some(confirmed_save(app, 1, 1, next.clone(), "Divisor revisado").await),
             None
         )
         .await
@@ -401,11 +416,88 @@ async fn race(owner: &PgPool, app: &Router, draft: Draft) {
     );
 }
 
+async fn material_changes_require_reconfirmation(owner: &PgPool, app: &Router) {
+    let draft = choose(&["2025-05"], Divisor::Elegiveis);
+    let before = confirmed_save(app, 1, 2, draft.clone(), "Configuração revisada").await;
+    sqlx::query(
+        "UPDATE esocial.calculation_profile_rules SET count_hours=false WHERE profile_id=1",
+    )
+    .execute(owner)
+    .await
+    .unwrap();
+
+    let (status, problem) = request(app, SAVE, Some(before.clone()), None).await;
+    assert_eq!(status, 409);
+    assert!(problem["message"]
+        .to_string()
+        .contains("regras financeiras"));
+    let updated = confirmed_save(app, 1, 2, draft.clone(), "Nova classificação conferida").await;
+    assert_ne!(
+        before["confirmacao"]["regras"],
+        updated["confirmacao"]["regras"]
+    );
+    assert_eq!(
+        before["confirmacao"]["evidencias"],
+        updated["confirmacao"]["evidencias"]
+    );
+    let (status, saved) = request(app, SAVE, Some(updated), None).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["versao"], 3);
+    assert_eq!(saved["base"]["aplicada"][1]["perfil_id"], 1);
+    let before = confirmed_save(app, 1, 3, draft.clone(), "Nova folha conferida").await;
+    sqlx::raw_sql(r#"
+        INSERT INTO esocial.imported_event_documents(xml_hash,metadata) VALUES (repeat('9',64),'{}');
+        INSERT INTO esocial.remuneration_events (xml_hash,employer_kind,employer_number,environment,competence,assessment,cpf,kind,header)
+        VALUES (repeat('9',64),'1','00000000','1','2025-05','1','00000000001','remuneration','{}');
+        INSERT INTO esocial.remuneration_decisions(xml_hash,state) VALUES (repeat('9',64),'effective');
+        INSERT INTO esocial.remuneration_items(xml_hash,ordinal,period_kind,period,matricula,code,rubric_table,amount,quantity,natures)
+        VALUES (repeat('9',64),1,'monthly','2025-05','E3-A','HX','FOLHA',25,1,'["1003"]'),
+               (repeat('9',64),2,'monthly','2025-05','E3-A','PEND','FOLHA',10,1,'["1003"]');
+    "#).execute(owner).await.unwrap();
+    let (status, problem) = request(app, SAVE, Some(before.clone()), None).await;
+    assert_eq!(status, 409);
+    assert!(problem["message"]
+        .to_string()
+        .contains("evidências publicadas"));
+    let report = preview(app, window(), &[(1, Some(&draft))]).await;
+    let row = &report["vinculos"][0];
+    assert_eq!(row["revisao"]["versao"], 3);
+    assert_eq!(row["revisao"]["base"]["assinaturas"], before["confirmacao"]);
+    assert_eq!(
+        row["confirmacao"]["regras"],
+        before["confirmacao"]["regras"]
+    );
+    assert_ne!(
+        row["confirmacao"]["evidencias"],
+        before["confirmacao"]["evidencias"]
+    );
+    assert_eq!(row["calculo"]["competencias"][1]["valor"], "125");
+    assert_eq!(row["calculo"]["competencias"][1]["estado_valor"], "parcial");
+    assert_eq!(row["calculo"]["competencias"][1]["horas"], Value::Null);
+    assert_eq!(
+        row["calculo"]["competencias"][1]["estado_horas"],
+        "indisponivel"
+    );
+    assert_eq!(row["calculo"]["media_valor"], Value::Null);
+    let confirmed = confirmed_save(app, 1, 3, draft, "Nova folha conferida").await;
+    let (status, revised) = request(app, SAVE, Some(confirmed), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(revised["versao"], 4);
+}
+
 async fn revoke_during_save(owner: &PgPool, app: &Router) {
     let user: Uuid = sqlx::query_scalar("SELECT id FROM auth.users WHERE login='fictional.admin'")
         .fetch_one(owner)
         .await
         .unwrap();
+    let form = confirmed_save(
+        app,
+        2,
+        0,
+        choose(&["2025-05"], Divisor::Elegiveis),
+        "Permissão revogada",
+    )
+    .await;
     let mut revocation = owner.begin().await.unwrap();
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *revocation)
@@ -417,20 +509,7 @@ async fn revoke_during_save(owner: &PgPool, app: &Router) {
         .await
         .unwrap();
     let candidate = app.clone();
-    let pending = tokio::spawn(async move {
-        request(
-            &candidate,
-            SAVE,
-            Some(save_body(
-                2,
-                0,
-                choose(&["2025-05"], Divisor::Elegiveis),
-                "Permissão revogada",
-            )),
-            None,
-        )
-        .await
-    });
+    let pending = tokio::spawn(async move { request(&candidate, SAVE, Some(form), None).await });
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let waiting: bool = sqlx::query_scalar(
@@ -473,7 +552,8 @@ async fn revoke_during_save(owner: &PgPool, app: &Router) {
                 2,
                 0,
                 choose(&["2025-05"], Divisor::Elegiveis),
-                "Leitor"
+                "Leitor",
+                None,
             )),
             None
         )
@@ -514,6 +594,7 @@ async fn review_calculates_by_link_and_preserves_audit_across_conflicts_and_revo
     let draft = calculate(&app).await;
     list_and_scope(&app).await;
     race(&owner, &app, draft).await;
+    material_changes_require_reconfirmation(&owner, &app).await;
     revoke_during_save(&owner, &app).await;
     assert!(
         sqlx::query("UPDATE esocial.payroll_average_revisions SET reason='proibido'")

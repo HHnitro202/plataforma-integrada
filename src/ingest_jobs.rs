@@ -9,7 +9,7 @@ mod storage;
 mod worker;
 
 pub use http::routes;
-pub(crate) use reconcile_store::lock as lock_publication;
+pub(crate) use reconcile_store::{lock as lock_publication, lock_review as lock_published_review};
 pub use report::check as check_bulk_payroll;
 pub use worker::{run, run_until};
 

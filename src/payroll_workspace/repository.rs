@@ -1,4 +1,4 @@
-use super::{revisions, Problem, Scope, Search, SAVE_PERMISSION};
+use super::{confirmation, revisions, Problem, Scope, Search, SAVE_PERMISSION};
 use crate::{absence_http, auth::Principal, consultation_http};
 use chrono::NaiveDate;
 use module_esocial::{
@@ -36,7 +36,7 @@ pub(super) async fn choices(pool: &PgPool, search: Search) -> Result<Choices, Pr
 }
 
 #[derive(FromRow)]
-struct Link {
+pub(super) struct Link {
     id: i64,
     name: String,
     matricula: Option<String>,
@@ -75,59 +75,35 @@ pub(super) async fn consult(
             vinculos: Vec::new(),
         });
     }
-    let links = sqlx::query_as::<_, Link>(
-        "SELECT r.id,coalesce(p.name,'Pessoa sem nome no cadastro') AS name,r.matricula,
-                r.admission AS admissao,r.termination AS desligamento,
-                coalesce(s.status='terminated',false) AND r.termination IS NULL AS desligamento_sem_data
-         FROM esocial.employment_relationships r JOIN core.people p ON p.id=r.person_id
-         LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id
-         WHERE r.company_id=$1 AND r.id=ANY($2) AND NOT r.cadastral_inactive",
-    ).bind(company).bind(ids).fetch_all(&mut *tx).await?;
-    if links.len() != ids.len() {
-        return Err(crate::auth::Error::Denied.into());
-    }
-
-    let mut evidence = BTreeMap::<i64, Vec<MonthEvidence>>::new();
-    for (link, row) in
-        absence_http::repository::load_batch(&mut tx, company, ids, &scope.months).await?
-    {
-        evidence.entry(link).or_default().push(row);
-    }
+    let mut facts = facts(&mut tx, scope, ids).await?;
     let mut saved = revisions::latest(&mut tx, scope, ids).await?;
-    let mut movements = payroll_lines(&mut tx, scope, ids).await?;
     let config = configuration(&mut tx, scope).await?;
     let applied = config.months();
     tx.commit().await?;
 
-    let mut links: BTreeMap<_, _> = links.into_iter().map(|link| (link.id, link)).collect();
+    let rules = confirmation::rules(scope, &config, &applied)?;
     let mut vinculos = Vec::with_capacity(selection.len());
     for item in selection {
-        let link = links
+        let facts = facts
             .remove(&item.vinculo)
             .ok_or(crate::auth::Error::Denied)?;
+        let link = &facts.link;
         let revisao = saved.remove(&link.id).unwrap_or_default();
         let usado = item.rascunho.unwrap_or_else(|| revisao.estado.clone());
-        let (periodos, months) = documented(
-            scope,
-            &link,
-            evidence.get(&link.id).map_or(&[], Vec::as_slice),
-        );
-        let calculo = payroll_review::review(
-            &usado,
-            months,
-            movements.remove(&link.id).unwrap_or_default(),
-            &config.rules,
-        )
-        .map_err(|_| Problem::Calculation)?;
+        let confirmacao = facts.confirmation(scope, &usado, rules.clone())?;
+        let (periodos, months) = documented(scope, link, &facts.evidence);
+        let calculo = payroll_review::review(&usado, months, facts.movements, &config.rules)
+            .map_err(|_| Problem::Calculation)?;
         let vinculo = LinkChoice {
             vinculo: link.id,
-            nome: link.name,
-            matricula: link.matricula,
+            nome: link.name.clone(),
+            matricula: link.matricula.clone(),
         };
         vinculos.push(LinkReview {
             vinculo,
             revisao,
             usado,
+            confirmacao,
             periodos,
             calculo,
         });
@@ -137,6 +113,76 @@ pub(super) async fn consult(
         configuracao_aplicada: applied,
         vinculos,
     })
+}
+
+pub(super) struct LinkFacts {
+    link: Link,
+    evidence: Vec<MonthEvidence>,
+    movements: Vec<PayrollLine>,
+}
+
+impl LinkFacts {
+    pub(super) fn confirmation(
+        &self,
+        scope: &Scope,
+        draft: &payroll_review::Draft,
+        rules: String,
+    ) -> Result<payroll_review::Confirmation, Problem> {
+        let employment = (
+            self.link.admissao,
+            self.link.desligamento,
+            self.link.desligamento_sem_data,
+        );
+        confirmation::for_link(
+            scope,
+            self.link.id,
+            employment,
+            &self.evidence,
+            &self.movements,
+            draft,
+            rules,
+        )
+    }
+}
+
+pub(super) async fn facts(
+    conn: &mut PgConnection,
+    scope: &Scope,
+    ids: &[i64],
+) -> Result<BTreeMap<i64, LinkFacts>, Problem> {
+    let company = scope.window.empresa;
+    let links = sqlx::query_as::<_, Link>(
+        "SELECT r.id,coalesce(p.name,'Pessoa sem nome no cadastro') AS name,r.matricula,
+                r.admission AS admissao,r.termination AS desligamento,
+                coalesce(s.status='terminated',false) AND r.termination IS NULL AS desligamento_sem_data
+         FROM esocial.employment_relationships r JOIN core.people p ON p.id=r.person_id
+         LEFT JOIN esocial.current_employment_status s ON s.relationship_id=r.id
+         WHERE r.company_id=$1 AND r.id=ANY($2) AND NOT r.cadastral_inactive",
+    ).bind(company).bind(ids).fetch_all(&mut *conn).await?;
+    if links.len() != ids.len() {
+        return Err(crate::auth::Error::Denied.into());
+    }
+
+    let mut evidence = BTreeMap::<i64, Vec<MonthEvidence>>::new();
+    for (link, row) in
+        absence_http::repository::load_batch(conn, company, ids, &scope.months).await?
+    {
+        evidence.entry(link).or_default().push(row);
+    }
+    let mut movements = payroll_lines(conn, scope, ids).await?;
+    Ok(links
+        .into_iter()
+        .map(|link| {
+            (
+                link.id,
+                LinkFacts {
+                    evidence: evidence.remove(&link.id).unwrap_or_default(),
+                    movements: movements.remove(&link.id).unwrap_or_default(),
+                    link,
+                },
+            )
+        })
+        .collect())
 }
 
 pub(super) async fn configuration(
@@ -234,7 +280,7 @@ fn documented(
     (periods, months)
 }
 
-pub(super) async fn payroll_lines(
+async fn payroll_lines(
     conn: &mut PgConnection,
     scope: &Scope,
     ids: &[i64],

@@ -19,7 +19,7 @@ pub enum PayrollEvidence {
     EvidenciaInsuficienteOuConflitante,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AbsenceEvidence {
     pub inicio: NaiveDate,
     pub termino: Option<NaiveDate>,
@@ -28,7 +28,7 @@ pub struct AbsenceEvidence {
     pub evidencia: AbsenceDetails,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AbsenceDetails {
     pub reason: Option<String>,
     pub entitlement_start: Option<NaiveDate>,
@@ -41,7 +41,7 @@ impl AbsenceEvidence {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct MonthEvidence {
     pub competencia: String,
     pub remuneracao: PayrollEvidence,

@@ -1,3 +1,4 @@
+mod confirmation;
 mod repository;
 mod revisions;
 
@@ -96,7 +97,8 @@ async fn save(
     form: Result<Json<Save>, JsonRejection>,
 ) -> Result<Json<Versioned>, Problem> {
     let Json(save) = form.map_err(|_| Problem::Input)?;
-    let scope = Scope::new(save.janela.clone())?;
+    let mut scope = Scope::new(save.janela.clone())?;
+    scope.configuration = save.configuracao;
     let reason = save.justificativa.trim();
     if !(1..=1000).contains(&reason.chars().count()) || save.versao < 0 {
         return Err(Problem::Input);
@@ -163,6 +165,7 @@ enum Problem {
     Input,
     Conflict,
     Configuration,
+    Reconfirm(&'static str),
     Capacity,
     Calculation,
 }
@@ -184,6 +187,7 @@ impl IntoResponse for Problem {
         let (status, message) = match self {
             Self::Auth(error) => return error.into_response(),
             Self::Input => (StatusCode::BAD_REQUEST, "Confira as datas, os vínculos, o divisor e a justificativa."),
+            Self::Reconfirm(message) => (StatusCode::CONFLICT, message),
             Self::Configuration => (StatusCode::BAD_REQUEST, "Selecione um catálogo e um perfil disponíveis."),
             Self::Conflict => (StatusCode::CONFLICT, "Outra sessão salvou esta revisão. Seu rascunho continua disponível. Recarregue a revisão para conferir a versão salva."),
             Self::Capacity => (StatusCode::UNPROCESSABLE_ENTITY, "O lote contém muitos lançamentos. Reduza a quantidade de vínculos ou a janela."),

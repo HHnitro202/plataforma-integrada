@@ -301,7 +301,11 @@ impl PageState {
             if untrack(|| self.stale()) || self.saving.get_untracked() { return; }
             let Some(janela) = self.applied.get_untracked() else { return; };
             let Some(edit) = self.edits.with_untracked(|edits| edits.get(&id).cloned()) else { return; };
-            let input = Save { janela, vinculo: id, versao: edit.stored.versao, estado: edit.draft, justificativa: edit.reason };
+            let confirmacao = self.report.with_untracked(|report| report.as_ref().and_then(|batch|
+                batch.vinculos.iter().find(|row| row.vinculo.vinculo == id && row.usado == edit.draft)
+                .map(|row| row.confirmacao.clone())
+            ));
+            let input = Save { janela, configuracao: Default::default(), confirmacao, vinculo: id, versao: edit.stored.versao, estado: edit.draft, justificativa: edit.reason };
             let generation = self.report_generation.get_untracked();
             self.saving.set(true);
             self.error.set(None);

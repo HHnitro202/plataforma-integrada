@@ -16,6 +16,14 @@ pub async fn lock(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+pub(crate) async fn lock_review(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(PUBLICATION_LOCK)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn publish(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO esocial.remuneration_events
         (xml_hash,employer_kind,employer_number,environment,competence,assessment,cpf,kind,header)

@@ -64,12 +64,29 @@ pub struct Draft {
     pub competencias: BTreeMap<String, Decision>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Confirmation {
+    pub regras: String,
+    pub evidencias: String,
+    pub conferencia: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CalculationBasis {
+    pub versao: u16,
+    pub selecao: RuleSelection,
+    pub aplicada: Vec<AppliedMonth>,
+    pub assinaturas: Confirmation,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Versioned {
     pub versao: i64,
     pub estado: Draft,
     pub justificativa: Option<String>,
     pub alterada_em: Option<String>,
+    #[serde(default)]
+    pub base: Option<CalculationBasis>,
 }
 
 impl Default for Versioned {
@@ -79,6 +96,7 @@ impl Default for Versioned {
             estado: Draft::default(),
             justificativa: None,
             alterada_em: None,
+            base: None,
         }
     }
 }
@@ -113,6 +131,10 @@ pub struct Consult {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Save {
     pub janela: Window,
+    #[serde(default)]
+    pub configuracao: RuleSelection,
+    #[serde(default)]
+    pub confirmacao: Option<Confirmation>,
     pub vinculo: i64,
     pub versao: i64,
     pub estado: Draft,
@@ -132,6 +154,7 @@ pub struct LinkReview {
     pub vinculo: LinkChoice,
     pub revisao: Versioned,
     pub usado: Draft,
+    pub confirmacao: Confirmation,
     pub periodos: Periods,
     pub calculo: Calculation,
 }
