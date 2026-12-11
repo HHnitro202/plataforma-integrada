@@ -93,6 +93,10 @@ fn private_export_matches_the_source() -> Result<()> {
 #[tokio::test]
 #[ignore = "Requires the private specification, archive and read-only access to PostgreSQL"]
 async fn private_publication_matches_the_source() -> Result<()> {
+    verify_publication().await
+}
+
+async fn verify_publication() -> Result<()> {
     let pool = crate::db::connect().await?;
     for (name, spec) in specs()? {
         let mut findings = Findings::default();
@@ -190,6 +194,6 @@ async fn compare_private_reference_workbook() -> Result<()> {
     if std::env::var_os("ESOCIAL_EXPORTED_XLSX").is_some() {
         private_export_matches_the_source()
     } else {
-        private_publication_matches_the_source().await
+        verify_publication().await
     }
 }
