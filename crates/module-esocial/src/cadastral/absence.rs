@@ -120,9 +120,11 @@ pub fn reconcile_periods<'a>(
     let mut open = Vec::<(NaiveDate, &'a str)>::new();
     let mut latest_end = None;
     let mut open_conflict = false;
-    for (date, end_only, hash, event) in boundaries {
+    let mut boundaries = boundaries.into_iter().peekable();
+    while let Some((date, end_only, hash, event)) = boundaries.next() {
         if end_only {
-            if open.len() == 1 && !open_conflict {
+            let more_ends = boundaries.peek().is_some_and(|boundary| boundary.1);
+            if open.len() == 1 && !open_conflict && !more_ends {
                 let (start, start_document) = open[0];
                 periods.push(AbsencePeriod {
                     start,
@@ -131,14 +133,17 @@ pub fn reconcile_periods<'a>(
                     end_document: Some(hash),
                 });
                 latest_end = Some(date);
-            } else if open.is_empty() {
-                issues.push((hash, "absence_end_without_start"));
             } else {
-                issues.push((hash, "absence_ambiguous_boundaries"));
-                issues.extend(
-                    open.iter()
-                        .map(|&(_, start)| (start, "absence_ambiguous_boundaries")),
-                );
+                let code = if open.is_empty() {
+                    "absence_end_without_start"
+                } else {
+                    "absence_ambiguous_boundaries"
+                };
+                issues.push((hash, code));
+                while let Some((_, _, hash, _)) = boundaries.next_if(|boundary| boundary.1) {
+                    issues.push((hash, code));
+                }
+                issues.extend(open.iter().map(|&(_, start)| (start, code)));
             }
             open.clear();
             open_conflict = false;

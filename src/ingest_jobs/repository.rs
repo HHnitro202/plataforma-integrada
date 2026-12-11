@@ -10,7 +10,7 @@ type Result<T> = std::result::Result<T, sqlx::Error>;
 
 pub(super) const QUOTA_LOCK: i64 = 21121;
 const KIND: &str = "esocial.archive";
-// Older workers can keep processing ordinary imports during a rolling upgrade.
+// Older workers do not recognize this versioned recovery contract.
 const ABSENCE_BACKFILL_KIND: &str = "esocial.absence-backfill-v1";
 const CADASTRAL_BACKFILL_KIND: &str = "esocial.cadastral-backfill";
 

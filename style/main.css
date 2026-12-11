@@ -322,6 +322,7 @@ code { padding: .15rem .3rem; border-radius: 4px; background: #edf2f8; white-spa
 .payroll-table thead { background: #f4f7fb; color: #344f69; }
 .payroll-table th:first-child { text-align: left; min-width: 9rem; }
 .payroll-table-wrap[aria-label="Pendências de vínculo"] .payroll-table { min-inline-size: 34rem; }
+.payroll-table-wrap[aria-label="Pendências de vínculo"] .ingest-outcome a + a { margin-inline-start: .65rem; }
 .payroll-table tbody td { white-space: nowrap; }
 .payroll-table tbody th { max-inline-size: 16rem; font-weight: 550; }
 .payroll-table :is(td, th).payroll-text { min-inline-size: 9rem; max-inline-size: 16rem; white-space: normal; }
@@ -386,6 +387,9 @@ code { padding: .15rem .3rem; border-radius: 4px; background: #edf2f8; white-spa
 .consultation-applied p { margin-block: .3rem; }
 .consultation-rules td .registry-secondary { margin-inline-start: .65rem; }
 
+.payroll-table-wrap[aria-label="Processamentos"] .payroll-table { min-inline-size: 58rem; }
+.payroll-table-wrap[aria-label="Processamentos"] th { overflow-wrap: normal; }
+.payroll-table-wrap[aria-label="Processamentos"] .status-pill { min-inline-size: 7rem; }
 .payroll-table td.ingest-outcome { white-space: normal; min-width: 17rem; text-align: left; }
 .ingest-outcome summary { cursor: pointer; }
 .ingest-outcome dl { margin: .5rem 0; }
