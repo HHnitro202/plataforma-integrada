@@ -70,7 +70,7 @@ async function captureResults(first, dir) {
   await capture(first,dir,'consulta-detalhe', `[...document.querySelectorAll('button')].find(b=>b.textContent==='Fechar detalhes')?.parentElement.scrollIntoView()`);
 }
 
-async function verifyRevocation(first, second, db, lock) {
+async function verifyRevocation(second, db, lock) {
   const count = () => db("SELECT count(*) FROM audit.events WHERE action='export_xlsx' AND company_id=1");
   const before = count();
   await lock.run('BEGIN;');
@@ -92,6 +92,26 @@ async function verifyRevocation(first, second, db, lock) {
   } finally {
     lock.close();
   }
+}
+
+async function verifyObsoleteResponse(page) {
+  await page.evalPage(`(() => {
+    const send = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (!response.url.endsWith('/api/esocial/consulta/tela')) return response;
+      return new Promise(resolve => {
+        window.releaseDelayedReport = () => resolve(response);
+      });
+    };
+    document.querySelector('.consultation-page form').requestSubmit();
+  })()`);
+  await wait(page, "typeof window.releaseDelayedReport === 'function'");
+  await page.evalPage(`[...document.querySelectorAll('.working-company button')].find(b=>b.textContent==='Horizonte Fictícia').click()`);
+  await wait(page, `location.search==='?empresa=2' && document.querySelector('main').innerText.includes('Nenhuma competência com remuneração efetiva')`);
+  await page.evalPage('window.releaseDelayedReport()');
+  await pause(250);
+  assert.equal(await page.evalPage("!!document.querySelector('.consultation-applied')"),false);
 }
 
 export async function consultation({ mode, dir, first, second, db, enrollment, login, redeem, secretFrom, transaction }) {
@@ -151,6 +171,7 @@ export async function consultation({ mode, dir, first, second, db, enrollment, l
   assert.equal((await second.call(path+'/tela',query,'forged')).status,403);
   assert.equal((await second.call(path+'/exportar/xlsx',query)).status,403);
   assert.equal((await first.post('/administracao/empresas',{users:'consulta.ficticia',company:1,role:'operator',operation:'grant'})).status,200);
-  await verifyRevocation(first,second,db,transaction());
+  await verifyRevocation(second,db,transaction());
+  await verifyObsoleteResponse(first);
   console.log('FIX-002: authenticated consultation, foreign company denied, export revalidated, and browser evidence recorded');
 }
