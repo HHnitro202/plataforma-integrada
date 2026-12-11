@@ -20,9 +20,14 @@ VALUES (1,1,'E3-A','2024-04-20'),(1,1,'E3-B','2024-04-20'),
 INSERT INTO esocial.employment_relationships(company_id,person_id,matricula,admission)
 SELECT 1,id,'E3-'||id,'2024-04-20' FROM core.people WHERE id>2 ORDER BY id;
 
-INSERT INTO esocial.overtime_reporting_rules
-    (company_id,code,rubric_table,effective_from,description,include_value,count_hours)
-VALUES (1,'HX','FOLHA','2024-01','Horas extras sintéticas',true,true);
+INSERT INTO core.rubric_catalogs(name,source)
+VALUES ('Catálogo compartilhado fictício','Fixture E3.1');
+INSERT INTO core.rubric_definitions(catalog_id,code,"table",description,nature,"first",provenance)
+VALUES (1,'HX','FOLHA','Horas extras sintéticas','1003','2024-01','Fixture E3.1');
+INSERT INTO esocial.calculation_profile_rules(profile_id,definition_id,include_value,count_hours)
+SELECT 1,id,true,true FROM core.rubric_definitions WHERE code='HX';
+INSERT INTO esocial.company_catalogs(company_id,catalog_id,profile_id,"first")
+VALUES (1,1,1,'2024-01');
 
 CREATE TEMP TABLE e3_monthly (
     digest text, cpf text, matricula text, competence text, rubric text, amount numeric, quantity numeric

@@ -1,5 +1,8 @@
 //! Payroll averages review contract, shared by the engine and its interface.
-use crate::model::Decimal;
+use crate::{
+    consultation::{AppliedMonth, RuleSelection},
+    model::Decimal,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -102,6 +105,8 @@ pub struct Selection {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Consult {
     pub janela: Window,
+    #[serde(default)]
+    pub configuracao: RuleSelection,
     pub vinculos: Vec<Selection>,
 }
 
@@ -117,6 +122,8 @@ pub struct Save {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Batch {
     pub pode_salvar: bool,
+    #[serde(default)]
+    pub configuracao_aplicada: Vec<AppliedMonth>,
     pub vinculos: Vec<LinkReview>,
 }
 
@@ -153,6 +160,18 @@ pub struct Period {
     pub fim_sugerido: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinancialState {
+    Conhecido,
+    ZeroConfirmado,
+    Parcial,
+    Indisponivel,
+    SemParcelasAplicaveis,
+    SemRemuneracaoPublicada,
+    SemEvidencia,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Month {
     pub competencia: String,
@@ -167,6 +186,8 @@ pub struct Month {
     pub decisao: Option<Decision>,
     pub valor: Option<Decimal>,
     pub horas: Option<Decimal>,
+    pub estado_valor: FinancialState,
+    pub estado_horas: FinancialState,
     pub ocorrencia: String,
     pub rubricas_pendentes: Vec<String>,
 }

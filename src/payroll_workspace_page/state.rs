@@ -253,7 +253,7 @@ impl PageState {
                 vinculo: link.vinculo,
                 rascunho: (!reset).then(|| drafts.get(&link.vinculo).map(|edit| edit.draft.clone())).flatten(),
             }).collect();
-            let input = Consult { janela: window, vinculos };
+            let input = Consult { janela: window, configuracao: Default::default(), vinculos };
             let generation = self.report_generation.get_untracked().wrapping_add(1);
             self.report_generation.set(generation);
             self.busy.set(true);

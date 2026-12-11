@@ -208,7 +208,14 @@ async fn reporting_snapshot(
     let (rules, catalogs) = if query.reference_profile {
         (Vec::new(), Vec::new())
     } else {
-        reporting_rules(&mut tx, query, periods).await?
+        let selection = RuleSelection {
+            catalog_id: query.catalog_id,
+            profile_id: query.profile_id,
+        };
+        let resolved =
+            super::configuration::load(&mut tx, query.company_id, selection, periods).await?;
+        let catalogs = resolved.historical_catalogs();
+        (resolved.rules, catalogs)
     };
     let pending: Vec<(Option<String>, Option<String>, String)> = sqlx::query_as(
         "SELECT DISTINCT e.cpf,p.name,coalesce(e.competence,'')
@@ -276,126 +283,6 @@ async fn reporting_snapshot(
         },
         detail,
         registration,
-    ))
-}
-
-#[derive(FromRow)]
-struct RuleRow {
-    code: String,
-    table: String,
-    first: String,
-    last: Option<String>,
-    description: String,
-    include_value: Option<bool>,
-    count_hours: Option<bool>,
-    company_exception: bool,
-    nature: Option<String>,
-}
-
-#[derive(FromRow)]
-struct AssignedMonth {
-    period: String,
-    ordinal: i64,
-    catalog_id: i64,
-    catalog: String,
-    source: String,
-    profile_id: Option<i64>,
-    profile: Option<String>,
-}
-
-pub(crate) async fn reporting_rules(
-    conn: &mut PgConnection,
-    query: &Query,
-    periods: &[String],
-) -> Result<(Vec<Rule>, Vec<AppliedCatalog>)> {
-    let valid: bool = sqlx::query_scalar("SELECT
-       ($1::bigint IS NULL OR EXISTS (SELECT FROM core.rubric_catalogs WHERE id=$1 AND active))
-       AND ($2::bigint IS NULL OR EXISTS (SELECT FROM esocial.calculation_profiles WHERE id=$2 AND active))")
-        .bind(query.catalog_id).bind(query.profile_id).fetch_one(&mut *conn).await?;
-    if !valid {
-        return Err(Problem::input(
-            "Selecione um catálogo e um perfil disponíveis.",
-        ));
-    }
-    let assignments = sqlx::query_as::<_, AssignedMonth>(
-       r#"SELECT m.period,m.ordinal,c.id AS catalog_id,c.name AS catalog,c.source,p.id AS profile_id,p.name AS profile
-          FROM unnest($2::text[]) WITH ORDINALITY m(period,ordinal)
-          LEFT JOIN LATERAL (
-             SELECT a.catalog_id,a.profile_id FROM esocial.company_catalogs a
-              WHERE a.company_id=$1 AND m.period BETWEEN a."first" AND coalesce(a."last",'9999-12')
-              ORDER BY a."first" DESC LIMIT 1
-          ) a ON true
-          JOIN core.rubric_catalogs c ON c.id=coalesce($3,a.catalog_id) AND c.active
-          LEFT JOIN esocial.calculation_profiles p ON p.id=coalesce($4,a.profile_id) AND p.active
-          ORDER BY m.ordinal"#)
-        .bind(query.company_id).bind(periods).bind(query.catalog_id).bind(query.profile_id)
-        .fetch_all(&mut *conn).await?;
-    let mut rows = sqlx::query_as::<_, RuleRow>(
-       r#"SELECT code,rubric_table AS "table",effective_from AS "first",effective_until AS "last",
-            description,include_value,count_hours,true AS company_exception,NULL::text AS nature
-          FROM esocial.overtime_reporting_rules
-          WHERE company_id=$1 AND effective_from<=$2 AND (effective_until IS NULL OR effective_until >= $3)
-          LIMIT 5001"#).bind(query.company_id).bind(&query.last).bind(&query.first).fetch_all(&mut *conn).await?;
-    if rows.len() > 5000 {
-        return Err(Problem::too_large());
-    }
-    if !assignments.is_empty() {
-        let months: Vec<_> = assignments.iter().map(|m| m.period.as_str()).collect();
-        let catalogs: Vec<_> = assignments.iter().map(|m| m.catalog_id).collect();
-        let profiles: Vec<_> = assignments.iter().map(|m| m.profile_id).collect();
-        rows.extend(sqlx::query_as::<_, RuleRow>(
-            r#"SELECT d.code,d."table",m.period AS "first",m.period AS "last",d.description,
-                     r.include_value,r.count_hours,false AS company_exception,d.nature
-               FROM unnest($1::text[],$2::bigint[],$3::bigint[]) m(period,catalog,profile)
-               JOIN core.rubric_definitions d ON d.catalog_id=m.catalog AND d.active
-                 AND m.period BETWEEN d."first" AND coalesce(d."last",'9999-12')
-               LEFT JOIN esocial.calculation_profile_rules r ON r.definition_id=d.id AND r.profile_id=m.profile
-               LIMIT 30001"#).bind(months).bind(catalogs).bind(profiles)
-            .fetch_all(conn).await?);
-    }
-    if rows.len() > 30000 {
-        return Err(Problem::too_large());
-    }
-    let mut names = Vec::<AppliedCatalog>::new();
-    let mut previous = 0;
-    for assignment in assignments {
-        match names.last_mut() {
-            Some(last)
-                if assignment.ordinal == previous + 1
-                    && last.catalog_id == assignment.catalog_id
-                    && last.profile_id == assignment.profile_id =>
-            {
-                last.last = assignment.period;
-            }
-            _ => names.push(AppliedCatalog {
-                catalog_id: assignment.catalog_id,
-                catalog: assignment.catalog,
-                source: assignment.source,
-                profile_id: assignment.profile_id,
-                profile: assignment.profile,
-                first: assignment.period.clone(),
-                last: assignment.period,
-            }),
-        }
-        previous = assignment.ordinal;
-    }
-    Ok((
-        rows.into_iter()
-            .map(|row| Rule {
-                key: RubricKey {
-                    code: row.code,
-                    table: (!row.table.is_empty()).then_some(row.table),
-                },
-                first: row.first,
-                last: row.last,
-                description: row.description,
-                include_value: row.include_value,
-                count_hours: row.count_hours,
-                company_exception: row.company_exception,
-                nature: row.nature,
-            })
-            .collect(),
-        names,
     ))
 }
 

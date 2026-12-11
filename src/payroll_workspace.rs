@@ -18,6 +18,7 @@ use axum::{
 };
 use chrono::NaiveDate;
 use module_esocial::{
+    consultation::RuleSelection,
     payroll_averages::{CalculationWindow, CalendarMonth},
     payroll_review::{Batch, Choices, Consult, Divisor, Draft, Save, Versioned, Window, MAX_LINKS},
 };
@@ -69,7 +70,8 @@ async fn consult(
     form: Result<Json<Consult>, JsonRejection>,
 ) -> Result<Json<Batch>, Problem> {
     let Json(form) = form.map_err(|_| Problem::Input)?;
-    let scope = Scope::new(form.janela)?;
+    let mut scope = Scope::new(form.janela)?;
+    scope.configuration = form.configuracao;
     let ids: Vec<_> = form.vinculos.iter().map(|row| row.vinculo).collect();
     if ids.len() > MAX_LINKS || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
         return Err(Problem::Input);
@@ -107,6 +109,7 @@ async fn save(
 
 struct Scope {
     window: Window,
+    configuration: RuleSelection,
     reference: NaiveDate,
     calculation: CalculationWindow,
     months: Vec<CalendarMonth>,
@@ -134,6 +137,7 @@ impl Scope {
         }
         Ok(Self {
             window,
+            configuration: RuleSelection::default(),
             reference,
             calculation,
             months,
@@ -158,6 +162,7 @@ enum Problem {
     Auth(auth::Error),
     Input,
     Conflict,
+    Configuration,
     Capacity,
     Calculation,
 }
@@ -179,6 +184,7 @@ impl IntoResponse for Problem {
         let (status, message) = match self {
             Self::Auth(error) => return error.into_response(),
             Self::Input => (StatusCode::BAD_REQUEST, "Confira as datas, os vínculos, o divisor e a justificativa."),
+            Self::Configuration => (StatusCode::BAD_REQUEST, "Selecione um catálogo e um perfil disponíveis."),
             Self::Conflict => (StatusCode::CONFLICT, "Outra sessão salvou esta revisão. Seu rascunho continua disponível. Recarregue a revisão para conferir a versão salva."),
             Self::Capacity => (StatusCode::UNPROCESSABLE_ENTITY, "O lote contém muitos lançamentos. Reduza a quantidade de vínculos ou a janela."),
             Self::Calculation => (StatusCode::UNPROCESSABLE_ENTITY, "Não foi possível representar o resultado com a precisão disponível."),

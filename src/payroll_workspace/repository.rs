@@ -2,7 +2,7 @@ use super::{revisions, Problem, Scope, Search, SAVE_PERMISSION};
 use crate::{absence_http, auth::Principal, consultation_http};
 use chrono::NaiveDate;
 use module_esocial::{
-    consultation::{Query, MAX_ITEMS},
+    consultation::MAX_ITEMS,
     model::Decimal,
     payroll_averages::{self, Eligibility, Employment, EndSource, MonthEvidence, ReviewPolicy},
     payroll_review::{
@@ -73,6 +73,7 @@ pub(super) async fn consult(
         tx.commit().await?;
         return Ok(Batch {
             pode_salvar,
+            configuracao_aplicada: Vec::new(),
             vinculos: Vec::new(),
         });
     }
@@ -96,16 +97,8 @@ pub(super) async fn consult(
     }
     let mut saved = revisions::latest(&mut tx, scope, ids).await?;
     let mut movements = payroll_lines(&mut tx, company, ids, &scope.labels).await?;
-    let rules_query = Query {
-        company_id: company,
-        first: scope.labels.first().cloned().ok_or(Problem::Input)?,
-        last: scope.labels.last().cloned().ok_or(Problem::Input)?,
-        ..Query::default()
-    };
-    let (rules, _) =
-        consultation_http::repository::reporting_rules(&mut tx, &rules_query, &scope.labels)
-            .await
-            .map_err(|_| crate::auth::Error::Unavailable)?;
+    let config = configuration(&mut tx, scope).await?;
+    let applied = config.months();
     tx.commit().await?;
 
     let mut links: BTreeMap<_, _> = links.into_iter().map(|link| (link.id, link)).collect();
@@ -125,7 +118,7 @@ pub(super) async fn consult(
             &usado,
             months,
             movements.remove(&link.id).unwrap_or_default(),
-            &rules,
+            &config.rules,
         )
         .map_err(|_| Problem::Calculation)?;
         let vinculo = LinkChoice {
@@ -143,7 +136,26 @@ pub(super) async fn consult(
     }
     Ok(Batch {
         pode_salvar,
+        configuracao_aplicada: applied,
         vinculos,
+    })
+}
+
+pub(super) async fn configuration(
+    conn: &mut PgConnection,
+    scope: &Scope,
+) -> Result<consultation_http::configuration::Configuration, Problem> {
+    use axum::response::IntoResponse;
+    consultation_http::configuration::load(
+        conn,
+        scope.window.empresa,
+        scope.configuration,
+        &scope.labels,
+    )
+    .await
+    .map_err(|error| match error.into_response().status() {
+        axum::http::StatusCode::BAD_REQUEST => Problem::Configuration,
+        _ => crate::auth::Error::Unavailable.into(),
     })
 }
 

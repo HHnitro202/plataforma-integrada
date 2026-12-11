@@ -1,3 +1,4 @@
+pub(crate) mod configuration;
 mod presentation;
 pub(crate) mod repository;
 #[cfg(test)]

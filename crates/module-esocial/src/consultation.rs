@@ -141,6 +141,25 @@ pub struct MonthlyAverage {
     pub provisional: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuleSelection {
+    pub catalog_id: Option<i64>,
+    pub profile_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AppliedMonth {
+    pub competencia: String,
+    pub catalogo_id: Option<i64>,
+    pub catalogo: Option<String>,
+    pub perfil_id: Option<i64>,
+    pub perfil: Option<String>,
+    pub catalogo_explicito: bool,
+    pub perfil_explicito: bool,
+    pub atribuicao_inicio: Option<String>,
+    pub atribuicao_fim: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AppliedCatalog {
     pub catalog_id: i64,

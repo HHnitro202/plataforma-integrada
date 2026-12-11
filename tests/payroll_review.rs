@@ -84,6 +84,55 @@ async fn preview(app: &Router, window: Window, ids: &[(i64, Option<&Draft>)]) ->
     payload
 }
 
+async fn explicit_configuration(owner: &PgPool, app: &Router) {
+    sqlx::query(r#"UPDATE esocial.company_catalogs SET "last"='2025-05' WHERE company_id=1"#)
+        .execute(owner)
+        .await
+        .unwrap();
+    let (status, report) = request(
+        app,
+        PREVIEW,
+        Some(json!({
+            "janela": window(), "vinculos": [{"vinculo":1}],
+            "configuracao": {"catalog_id":1,"profile_id":1}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{report}");
+    let months = &report["vinculos"][0]["calculo"]["competencias"];
+    assert_eq!(months[2]["valor"], "100");
+    assert_eq!(months[2]["horas"], "2");
+    assert_eq!(report["configuracao_aplicada"][2]["perfil_id"], 1);
+    assert_eq!(report["configuracao_aplicada"][2]["perfil_explicito"], true);
+
+    let automatic = preview(app, window(), &[(1, None)]).await;
+    let months = &automatic["vinculos"][0]["calculo"]["competencias"];
+    assert_eq!(months[1]["valor"], "100");
+    assert_eq!(months[2]["valor"], Value::Null);
+    assert_eq!(months[2]["estado_valor"], "indisponivel");
+    assert_eq!(months[2]["estado_horas"], "indisponivel");
+    assert_eq!(
+        automatic["configuracao_aplicada"][2]["catalogo_id"],
+        Value::Null
+    );
+    let (status, _) = request(
+        app,
+        PREVIEW,
+        Some(json!({
+            "janela": window(), "vinculos": [{"vinculo":1}],
+            "configuracao": {"catalog_id":1,"profile_id":999}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+    sqlx::query(r#"UPDATE esocial.company_catalogs SET "last"=NULL WHERE company_id=1"#)
+        .execute(owner)
+        .await
+        .unwrap();
+}
+
 fn choose(first: &[&str], method: Divisor) -> Draft {
     Draft {
         divisor: method,
@@ -419,6 +468,7 @@ async fn review_calculates_by_link_and_preserves_audit_across_conflicts_and_revo
         platform_web::payroll_workspace::routes(web.clone()),
         web.clone(),
     );
+    explicit_configuration(&owner, &app).await;
     let draft = calculate(&app).await;
     list_and_scope(&app).await;
     race(&owner, &app, draft).await;

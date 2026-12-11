@@ -36,6 +36,8 @@ struct Amounts {
     present: bool,
     value: Decimal,
     hours: Decimal,
+    known_value: bool,
+    known_hours: bool,
     movement: bool,
     missing_hours: bool,
     pending: BTreeSet<String>,
@@ -60,15 +62,40 @@ impl Amounts {
             return Ok(());
         }
         if rubric.include_value {
+            self.known_value = true;
             self.value = add(self.value, line.amount)?;
             self.movement |= line.has_value_movement;
         }
         if rubric.count_hours {
+            self.known_hours |= line.quantity.is_some();
             self.hours = add(self.hours, line.quantity.unwrap_or_default())?;
             self.movement |= line.has_quantity_movement;
             self.missing_hours |= line.missing_quantity;
         }
         Ok(())
+    }
+
+    fn metric(&self, hours: bool, coverage: &str) -> (Option<Decimal>, FinancialState) {
+        use FinancialState::*;
+        let (known, value) = if hours {
+            (self.known_hours, self.hours)
+        } else {
+            (self.known_value, self.value)
+        };
+        let uncertain = !self.pending.is_empty()
+            || (hours && self.missing_hours)
+            || coverage == "evidencia_insuficiente_ou_conflitante";
+        match (known, uncertain) {
+            (true, true) => (Some(value), Parcial),
+            (true, false) if value.is_zero() => (Some(value), ZeroConfirmado),
+            (true, false) => (Some(value), Conhecido),
+            (false, true) => (None, Indisponivel),
+            (false, false) if self.present => (None, SemParcelasAplicaveis),
+            (false, false) if coverage == "sem_remuneracao_publicada_do_vinculo" => {
+                (None, SemRemuneracaoPublicada)
+            }
+            (false, false) => (None, SemEvidencia),
+        }
     }
 
     fn occurrence(&self, payroll_known: bool) -> &'static str {
@@ -115,6 +142,8 @@ pub fn review(
             result.add_month(&month, &amount)?;
         }
         let occurrence = amount.occurrence(known_payroll);
+        let (valor, estado_valor) = amount.metric(false, &month.cobertura);
+        let (horas, estado_horas) = amount.metric(true, &month.cobertura);
         displayed.push(Month {
             competencia: month.competencia,
             dias_na_janela: month.dias_na_janela,
@@ -126,8 +155,10 @@ pub fn review(
             cobertura: month.cobertura,
             explicacao: month.explicacao,
             decisao: decision,
-            valor: amount.present.then_some(amount.value),
-            horas: (amount.present && !amount.missing_hours).then_some(amount.hours),
+            valor,
+            horas,
+            estado_valor,
+            estado_horas,
             ocorrencia: occurrence.into(),
             rubricas_pendentes: amount.pending.into_iter().collect(),
         });
