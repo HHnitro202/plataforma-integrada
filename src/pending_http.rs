@@ -28,6 +28,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
 #[derive(Deserialize)]
 struct Page {
     offset: Option<i64>,
+    empresa: Option<i64>,
 }
 
 async fn list(
@@ -76,10 +77,10 @@ async fn list(
          ), page AS (
            SELECT h.*,c.legal_name AS company,p.name AS worker
            FROM combined h LEFT JOIN core.companies c ON c.id=h.company_id
-           LEFT JOIN core.people p ON p.cpf=h.cpf WHERE h.company_id=ANY($2)
+           LEFT JOIN core.people p ON p.cpf=h.cpf WHERE h.company_id=ANY($2) AND ($3::bigint IS NULL OR h.company_id=$3)
            ORDER BY coalesce(h.competence,h.event_date) DESC NULLS LAST,h.hash,h.group,h.issue LIMIT 51 OFFSET $1
          ) SELECT to_jsonb(page) FROM page",
-    ).bind(offset).bind(scope).fetch_all(&pool).await?;
+    ).bind(offset).bind(scope).bind(page.empresa).fetch_all(&pool).await?;
     let more = items.len() > 50;
     Ok(Json(
         serde_json::json!({"items":items.into_iter().take(50).collect::<Vec<_>>(),"more":more}),

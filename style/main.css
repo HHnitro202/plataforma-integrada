@@ -321,6 +321,7 @@ code { padding: .15rem .3rem; border-radius: 4px; background: #edf2f8; white-spa
 .payroll-table th, .payroll-table td { padding: .55rem .65rem; border-bottom: 1px solid var(--line); text-align: right; vertical-align: top; }
 .payroll-table thead { background: #f4f7fb; color: #344f69; }
 .payroll-table th:first-child { text-align: left; min-width: 9rem; }
+.payroll-table-wrap[aria-label="Pendências de vínculo"] .payroll-table { min-inline-size: 34rem; }
 .payroll-table tbody td { white-space: nowrap; }
 .payroll-table tbody th { max-inline-size: 16rem; font-weight: 550; }
 .payroll-table :is(td, th).payroll-text { min-inline-size: 9rem; max-inline-size: 16rem; white-space: normal; }
@@ -613,3 +614,13 @@ small.rubric-note { display: block; }
   .auth-table-wrap[aria-label="Sessões ativas"] table { min-inline-size: 0; }
   .auth-table-wrap[aria-label="Sessões ativas"] :is(th, td) { padding-inline: .45rem; }
 }
+
+
+.working-company { padding: .55rem var(--page-gutter); background: var(--panel); border-bottom: 1px solid var(--line); }
+.working-company details { position: relative; width: fit-content; max-width: 100%; }
+.working-company summary { cursor: pointer; color: var(--muted); font-size: .84rem; }
+.working-company summary strong { margin-inline-start: .65rem; color: #21364c; overflow-wrap: anywhere; }
+.working-company-picker { position: absolute; z-index: 4; width: min(32rem, calc(100vw - 2 * var(--page-gutter))); padding: .9rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 .45rem 1.5rem #162d4b25; }
+.working-company-picker ul { max-height: 16rem; overflow: auto; }
+.working-company-picker .payroll-actions { margin: 0 0 .65rem; }
+.context-fields { min-inline-size: 0; margin: 0; padding: 0; border: 0; }

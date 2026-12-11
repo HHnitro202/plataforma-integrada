@@ -372,8 +372,8 @@ pub async fn fail(conn: &mut PgConnection, job: &Job, code: &str, retry: bool) -
 pub async fn retry(pool: &PgPool, id: Uuid, who: &Principal) -> crate::auth::Result<bool> {
     let mut tx = crate::auth::transaction::begin(pool).await?;
     who.maintenance_tx(&mut tx).await?;
-    let scope = who.scope_tx(&mut tx, "imports.submit").await?;
-    if scope.is_empty() || !job_access(&mut *tx, id, who.user_id, &scope, true).await? {
+    let scope = who.company_scope(&mut *tx, "imports.submit", true).await?;
+    if !scope.authorized() || !job_access(&mut *tx, id, who.user_id, &scope.ids, true).await? {
         return Err(crate::auth::Error::Denied);
     }
     let job: Option<i64> = sqlx::query_scalar(
@@ -492,8 +492,8 @@ pub async fn reprocess(
 ) -> crate::auth::Result<bool> {
     let mut tx = crate::auth::transaction::begin(pool).await?;
     who.maintenance_tx(&mut tx).await?;
-    let scope = who.scope_tx(&mut tx, "imports.replay").await?;
-    if scope.is_empty() || !job_access(&mut *tx, parent, who.user_id, &scope, false).await? {
+    let scope = who.company_scope(&mut *tx, "imports.replay", true).await?;
+    if !scope.authorized() || !job_access(&mut *tx, parent, who.user_id, &scope.ids, false).await? {
         return Err(crate::auth::Error::Denied);
     }
     let inserted = sqlx::query("INSERT INTO esocial.archive_imports

@@ -1,3 +1,4 @@
+use crate::working_company::{scoped_path, Area as CompanyArea, CompanyPicker, WorkingCompany};
 use leptos::prelude::*;
 
 pub(crate) const STYLESHEET: &str = "/pkg/platform-web.css";
@@ -69,6 +70,23 @@ impl Screen {
 
     pub(crate) fn path(self) -> &'static str {
         self.details().0
+    }
+
+    pub(crate) fn company_area(self) -> Option<CompanyArea> {
+        match self {
+            Self::Companies | Self::Workers => Some(CompanyArea::Registry),
+            Self::Consultation | Self::Rubrics => Some(CompanyArea::Payroll),
+            Self::Pending => Some(CompanyArea::Pending),
+            _ => None,
+        }
+    }
+
+    fn company_path(self, context: Option<WorkingCompany>) -> String {
+        scoped_path(
+            self.path(),
+            self.company_area()
+                .and_then(|_| context.and_then(WorkingCompany::active)),
+        )
     }
 
     fn label(self) -> &'static str {
@@ -291,6 +309,7 @@ async fn authorized_navigation(
 pub(crate) fn AppFrame(
     screen: Signal<Option<Screen>>,
     session: Signal<ShellSession>,
+    #[prop(optional)] context: Option<WorkingCompany>,
     children: Children,
 ) -> impl IntoView {
     view! {
@@ -327,6 +346,12 @@ pub(crate) fn AppFrame(
                 {move || view! { <SidebarNavigation session=session.get() screen=screen.get()/> }}
             </aside>
             <main class="shell-main" id="conteudo" tabindex="-1">
+                {move || {
+                    let context = context?;
+                    let screen = screen.get()?;
+                    let area = screen.company_area()?;
+                    Some(view! { <CompanyPicker context area path=screen.path()/> }.into_any())
+                }}
                 {move || view! { <ModuleNavigation session=session.get() screen=screen.get()/> }}
                 {children()}
             </main>
@@ -419,8 +444,9 @@ fn SidebarLink(
     current: Option<Screen>,
     active: bool,
 ) -> impl IntoView {
+    let context = use_context::<WorkingCompany>();
     view! {
-        <a href=target.path() rel="external" class="nav" class:active=active aria-current=(current == Some(target)).then_some("page")>
+        <a href=move || target.company_path(context) rel="external" class="nav" class:active=active aria-current=(current == Some(target)).then_some("page")>
             {label}
         </a>
     }
@@ -522,8 +548,9 @@ fn visible_links(
 
 #[component]
 fn ModuleLink(screen: Screen, current: Option<Screen>) -> impl IntoView {
+    let context = use_context::<WorkingCompany>();
     view! {
-        <a class="workspace-tab" href=screen.path() rel="external" aria-current=(current == Some(screen)).then_some("page")>
+        <a class="workspace-tab" href=move || screen.company_path(context) rel="external" aria-current=(current == Some(screen)).then_some("page")>
             {screen.label()}
         </a>
     }

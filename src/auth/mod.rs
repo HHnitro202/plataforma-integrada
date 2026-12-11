@@ -153,6 +153,23 @@ pub struct Principal {
     pub request_id: Uuid,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct CompanyScope {
+    unrestricted: bool,
+    assigned: bool,
+    pub(crate) ids: Vec<i64>,
+}
+
+impl CompanyScope {
+    pub(crate) fn authorized(&self) -> bool {
+        self.unrestricted || self.assigned
+    }
+
+    pub(crate) fn filter(&self) -> Option<&[i64]> {
+        (!self.unrestricted).then_some(&self.ids)
+    }
+}
+
 impl Principal {
     pub(crate) fn must_change_password(&self) -> bool {
         self.must_change_password
@@ -163,7 +180,27 @@ impl Principal {
         db: impl sqlx::PgExecutor<'e>,
         permission: &str,
     ) -> Result<Vec<i64>> {
-        Ok(sqlx::query_scalar(
+        Ok(self.company_scope(db, permission, true).await?.ids)
+    }
+
+    pub(crate) async fn can_use_company_permission(
+        &self,
+        db: &PgPool,
+        permission: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .company_scope(db, permission, false)
+            .await?
+            .authorized())
+    }
+
+    pub(crate) async fn company_scope<'e>(
+        &self,
+        db: impl sqlx::PgExecutor<'e>,
+        permission: &str,
+        expand: bool,
+    ) -> Result<CompanyScope> {
+        Ok(sqlx::query_as(
             "WITH actor AS (
                 SELECT s.user_id FROM auth.sessions s JOIN auth.users u ON u.id=s.user_id
                 WHERE s.id=$3 AND s.user_id=$1 AND s.revoked_at IS NULL AND u.disabled_at IS NULL
@@ -172,30 +209,36 @@ impl Principal {
              ), requested AS (
                 SELECT code FROM auth.permissions WHERE code=$2 AND NOT global_only
              )
-             SELECT c.id FROM core.companies c
-             WHERE EXISTS (
-                 SELECT FROM actor a JOIN auth.global_roles gr ON gr.user_id=a.user_id
-                 JOIN auth.role_permissions rp ON rp.role=gr.role
+             , global_scope AS (
+                 SELECT EXISTS (
+                     SELECT FROM actor a JOIN auth.global_roles gr ON gr.user_id=a.user_id
+                     JOIN auth.role_permissions rp ON rp.role=gr.role
+                     JOIN requested r ON r.code=rp.permission
+                     JOIN auth.role_permissions access ON access.role=gr.role
+                         AND access.permission='companies.access'
+                 ) AS unrestricted
+             ), company_scope AS (
+                 SELECT cr.company_id FROM actor a
+                 JOIN auth.company_roles cr ON cr.user_id=a.user_id
+                 JOIN auth.role_permissions rp ON rp.role=cr.role
                  JOIN requested r ON r.code=rp.permission
-                 JOIN auth.role_permissions access ON access.role=gr.role
-                     AND access.permission='companies.access'
+                 WHERE EXISTS (
+                     SELECT FROM auth.company_roles ar
+                     JOIN auth.role_permissions access ON access.role=ar.role
+                     WHERE ar.user_id=a.user_id AND ar.company_id=cr.company_id
+                       AND access.permission='companies.access'
+                 )
              )
-             UNION
-             SELECT cr.company_id FROM actor a
-             JOIN auth.company_roles cr ON cr.user_id=a.user_id
-             JOIN auth.role_permissions rp ON rp.role=cr.role
-             JOIN requested r ON r.code=rp.permission
-             WHERE EXISTS (
-                 SELECT FROM auth.company_roles ar
-                 JOIN auth.role_permissions access ON access.role=ar.role
-                 WHERE ar.user_id=a.user_id AND ar.company_id=cr.company_id
-                   AND access.permission='companies.access'
-             )",
+             SELECT unrestricted, EXISTS (SELECT FROM company_scope) AS assigned,
+                    ARRAY(SELECT id FROM core.companies WHERE $4 AND unrestricted
+                          UNION SELECT company_id FROM company_scope WHERE $4 AND NOT unrestricted) AS ids
+             FROM global_scope",
         )
         .bind(self.user_id)
         .bind(permission)
         .bind(self.session_id)
-        .fetch_all(db)
+        .bind(expand)
+        .fetch_one(db)
         .await?)
     }
 

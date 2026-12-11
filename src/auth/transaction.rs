@@ -123,11 +123,16 @@ impl Principal {
         self.guard(tx, None).await?;
         self.global_tx(tx, "users.manage").await?;
         self.global_tx(tx, "legacy.maintenance").await?;
-        let scope = self.scope_tx(tx, "imports.submit").await?;
+        let scope = self
+            .company_scope(&mut **tx, "imports.submit", true)
+            .await?;
+        if !scope.authorized() {
+            return Err(Error::Denied);
+        }
         let covered: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS (SELECT FROM core.companies WHERE NOT(id=ANY($1)))",
         )
-        .bind(scope)
+        .bind(scope.ids)
         .fetch_one(&mut **tx)
         .await?;
         covered.then_some(()).ok_or(Error::Denied)

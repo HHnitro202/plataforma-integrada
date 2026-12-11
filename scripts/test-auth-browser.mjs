@@ -150,7 +150,7 @@ async function captureStageOne(page, name, path) {
     assert.equal(await page.evalPage('location.pathname'), path);
     const loaded = {
       empresas: "document.querySelectorAll('.registry-choice').length > 0",
-      'horas-extras': "document.querySelector('main form select').options.length > 1",
+      'horas-extras': "document.querySelector('.working-company summary') !== null",
     }[name];
     if (loaded) {
       let ready = false;
@@ -175,6 +175,45 @@ async function captureStageOne(page, name, path) {
 }
 
 try {
+  if (process.env.IDENTITY_TEST_STAGE2 === '1') {
+    const { stage2 } = await import('./test-stage2-onboarding.mjs');
+    const observe = await browser();
+    const web = Number(process.env.IDENTITY_TEST_SIGNAL_PID);
+    const binary = process.env.IDENTITY_TEST_WEB_BINARY;
+    assert.ok(Number.isInteger(web) && web > 1 && binary);
+    assert.match(socketDir, /^\/tmp\//);
+    let restarted;
+    const probe = () => {
+      try { execFileSync('curl', ['-kfsS', '--max-time', '1', origin + '/health/live'], {stdio:'ignore'}); return true; }
+      catch { return false; }
+    };
+    const waitFor = async (active) => {
+      for (let attempt=0; attempt<100; attempt++) {
+        if (probe() === active) return;
+        await new Promise(resolve => setTimeout(resolve, 80));
+      }
+      throw new Error('Test web process did not reach expected readiness');
+    };
+    try {
+      await stage2({admin:first, employee:second, observe, db, enrollment:bootstrap, async visitAgain() {
+        process.kill(web, 'SIGTERM');
+        await waitFor(false);
+        restarted = spawn(binary, [], {stdio:'ignore'});
+        await waitFor(true);
+      }});
+    } finally {
+      if (restarted && restarted.exitCode === null && restarted.signalCode === null) {
+        const exited = new Promise(resolve => restarted.once('exit', resolve));
+        restarted.kill('SIGTERM');
+        await exited;
+      }
+      await observe.close();
+    }
+    await first.close();
+    await second.close();
+    socket.close();
+    process.exit(0);
+  }
   if (process.env.IDENTITY_TEST_EXISTING_ADMIN === '1') {
     assert.equal((await login(first, 'alpha.admin', password)).url, '/');
     await first.visit('/');
@@ -260,12 +299,11 @@ try {
   }
 
   assert.equal(db("SELECT count(*) FROM auth.company_roles r JOIN auth.users u ON u.id=r.user_id WHERE u.login='alpha.admin'"), '0');
-  assert.equal((await first.get('/api/esocial/consulta/empresas')).status, 403);
+  assert.equal((await first.get('/api/esocial/consulta/empresas')).status, 200);
   assert.equal((await first.call('/api/esocial/consulta/exportar/xlsx',
-    { company_id: 1, first: '2026-01', last: '2026-01', reference_profile: true })).status, 403);
+    { company_id: 1, first: '2026-01', last: '2026-01', reference_profile: true })).status, 200);
   assert.equal((await first.get('/administracao/')).url, '/administracao');
-  assert.equal((await first.call('/api/esocial/import-jobs/batches',
-    {files: [{name:'fictional.xml', bytes:32}]})).status, 403);
+  assert.equal((await first.get('/esocial/importar')).status, 200);
 
   const consoleLink = '.main-sidebar a[href="/administracao"]';
   const linkScript = 'document.querySelectorAll(' + JSON.stringify(consoleLink) + ')';
@@ -291,7 +329,8 @@ try {
 
   assert.equal((await act({ action: 'create', login: 'incomplete.office', initial_role: 'viewer' })).status, 400);
   assert.equal(db("SELECT count(*) FROM auth.users WHERE login='incomplete.office'"), '0');
-  const invitation = secretFrom(await act({ action: 'create', login: 'beta.office', initial_role: 'viewer', initial_company: 2 }));
+  const invitation = secretFrom(await act({ action: 'create', login: 'beta.office' }));
+  assert.equal((await first.post('/administracao/empresas', {users:'beta.office', company:2, role:'viewer', operation:'grant'})).status, 200);
   assert.equal(db("SELECT scope_kind||':'||cardinality(company_scope)||':'||(company_id IS NULL) FROM audit.events WHERE action='create' AND target=(SELECT id::text FROM auth.users WHERE login='beta.office')"), 'platform:0:true');
   assert.ok(invitation);
   assert.equal((await redeem(second, invitation, password)).url, '/entrar');
@@ -675,7 +714,7 @@ try {
   assert.doesNotMatch((await first.get('/administracao/auditoria')).text, /fixture_unclassified/);
   assert.equal((await act({action:'remove_company', user:alpha, role:'operator', company:2})).status, 200);
   assert.match((await first.get('/administracao/auditoria')).text, /fixture_multicompany/);
-  assert.equal((await first.call('/api/esocial/consulta/competencias', {company_id:2})).status, 403);
+  assert.equal((await first.call('/api/esocial/consulta/competencias', {company_id:2})).status, 200);
   assert.equal((await act({action:'grant_company', user:alpha, role:'operator', company:2})).status, 200);
 
   const demotions = await Promise.all([

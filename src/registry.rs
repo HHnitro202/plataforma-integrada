@@ -1,8 +1,12 @@
+use crate::working_company::{confirm_switch, scoped_path, WorkingCompany};
 mod import;
 pub(crate) mod registration_input;
 
 use leptos::prelude::*;
-use leptos_router::{components::A, hooks::use_query_map};
+use leptos_router::{
+    components::A,
+    hooks::{use_navigate, use_query_map},
+};
 use module_esocial::registry::{Field, PersonEdit, Status, WorkerEdit, WorkerInput, WorkerRecord};
 #[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
 use platform_core::registry::CompanyEdit;
@@ -21,18 +25,48 @@ pub(crate) use import::RegistryImport;
 
 #[component]
 pub(crate) fn Companies() -> AnyView {
-    let companies = RwSignal::new(Vec::<Company>::new());
+    let context = expect_context::<WorkingCompany>();
+    let navigate = use_navigate();
     let selected = RwSignal::new(None::<Company>);
     let site = RwSignal::new(None::<Establishment>);
-    let text = RwSignal::new(String::new());
     let message = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let form = NodeRef::<leptos::html::Form>::new();
-    Effect::new(move |_| refresh_companies(companies, message, String::new()));
+    let editing_allowed = move || match selected.get().map(|company| company.id) {
+        Some(id) => context.inspect(|page| page.editable.contains(&id)),
+        None => context.inspect(|page| page.create),
+    };
+    Effect::new(move |_| {
+        let company = context.page.with(|page| {
+            page.as_ref()
+                .and_then(|page| page.active.as_ref())
+                .map(|row| row.company.clone())
+        });
+        if company.as_ref().map(|row| row.id) != selected.get_untracked().as_ref().map(|row| row.id)
+        {
+            selected.set(company);
+            site.set(None);
+            context.dirty.set(false);
+        }
+    });
 
+    let change = {
+        let navigate = navigate.clone();
+        move |id: Option<i64>| {
+            if confirm_switch(context.dirty.get_untracked()) {
+                context.dirty.set(false);
+                if id.is_none() {
+                    selected.set(None);
+                    site.set(None);
+                }
+                navigate(&scoped_path("/empresas", id), Default::default());
+            }
+        }
+    };
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         browser_only! {
+            if !editing_allowed() { return; }
             let Some(data) = form_data(form, message) else { return; };
             let employer = form_registration(&data, true);
             let establishment = form_registration(&data, false);
@@ -54,16 +88,20 @@ pub(crate) fn Companies() -> AnyView {
                 }),
             };
             busy.set(true);
+            let navigate = navigate.clone();
             leptos::task::spawn_local(async move {
                 let result = api::post::<Company>("/api/registry/companies", &edit).await;
                 if busy.is_disposed() { return; }
                 busy.set(false);
                 match result {
                     Ok(company) => {
+                        let id = company.id;
                         selected.set(Some(company));
                         site.set(None);
+                        context.dirty.set(false);
                         message.set(Some("Empresa salva.".into()));
-                        refresh_companies(companies,message,text.get_untracked());
+                        navigate(&scoped_path("/empresas", Some(id)), Default::default());
+                        context.refresh.update(|n|*n+=1);
                     }
                     Err(error) => message.set(Some(error)),
                 }
@@ -77,37 +115,40 @@ pub(crate) fn Companies() -> AnyView {
             <p class="lead">"Consulte empresas, inscrições de empregadores e estabelecimentos."</p>
             <div class="registry-layout">
                 <section class="payroll-card">
-                    <form class="registry-toolbar" on:submit=move |event| {
-                        event.prevent_default();
-                        refresh_companies(companies,message,text.get_untracked());
-                    }>
-                        <label class="payroll-field">"Buscar empresa"
-                            <input placeholder="Nome ou inscrição" on:input=move |event| text.set(event_target_value(&event))/>
-                        </label>
-                        <button class="primary">"Buscar"</button>
-                    </form>
+                    <h2>"Empresas disponíveis"</h2>
+                    <p class="payroll-help">"Use Empresa de trabalho para buscar e avançar na lista."</p>
+                    {move || context.inspect(|page| page.choices.is_empty()).then_some("Nenhuma empresa encontrada.")}
                     <ul class="registry-list">
-                        {move || companies.get().into_iter().map(|company| {
+                        {{
+                        let change=change.clone();
+                        move || context.page.with(|page|page.as_ref().map(|page|page.choices.clone()).unwrap_or_default()).into_iter().map(|row| {
+                            let company = row.company;
+                            let change=change.clone();
                             let id = company.id;
                             let title=company.legal_name.clone();
                             let registration=company.employer.as_ref().map(|employer|display_registration(employer, true));
                             view! {
                                 <li>
                                     <button type="button" class="registry-choice" on:click=move |_| {
-                                        site.set(None); selected.set(Some(company.clone()));
+                                        change(Some(id));
                                     }><strong>{title}</strong><small>{registration}</small></button>
                                     <A href=format!("/departamento-pessoal/trabalhadores?empresa={id}")>"Vínculos"</A>
                                 </li>
                             }
-                        }).collect_view()}
+                        }).collect_view()}}
                     </ul>
-                    <button type="button" class="registry-secondary" on:click=move |_| {
-                        selected.set(None); site.set(None);
-                    }>"Nova empresa"</button>
+                    <Show when=move || context.inspect(|page| page.create)>
+                        {let change = change.clone(); view!{
+                            <button type="button" class="registry-secondary" on:click=move |_| change(None)>"Nova empresa"</button>
+                        }}
+                    </Show>
                 </section>
 
-                <form class="payroll-card" method="post" node_ref=form on:submit=submit>
-                    <h2>{move || if selected.with(Option::is_some) {"Editar empresa"} else {"Nova empresa"}}</h2>
+                <form class="payroll-card" method="post" node_ref=form on:submit=submit
+                    on:input=move |_| if editing_allowed() { context.dirty.set(true); }>
+                    <Show when=move || selected.with(Option::is_some) || context.inspect(|page|page.create)>
+                    <h2>{move || if selected.with(Option::is_none) {"Nova empresa"} else if editing_allowed() {"Editar empresa"} else {"Dados da empresa"}}</h2>
+                    <fieldset class="context-fields" disabled=move || !editing_allowed()>
                     <div class="payroll-fields">
                         <label class="payroll-field">"Razão social"
                             <input name="legal_name" required maxlength="300" prop:value=move || selected.with(|company|company.as_ref().map(|c|c.legal_name.clone()).unwrap_or_default())/>
@@ -140,31 +181,16 @@ pub(crate) fn Companies() -> AnyView {
                             <input name="label" maxlength="300" prop:value=move || site.with(|site|site.as_ref().and_then(|s|s.label.clone()).unwrap_or_default())/>
                         </label>
                     </div>
-                    <button class="primary" disabled=move || busy.get()>"Salvar empresa"</button>
+                    <Show when=editing_allowed>
+                        <button class="primary" disabled=move || busy.get()>"Salvar empresa"</button>
+                    </Show>
+                    </fieldset>
+                    </Show>
                     <Message message/>
                 </form>
             </div>
         </section>
     }.into_any()
-}
-
-#[cfg_attr(
-    not(all(feature = "hydrate", target_arch = "wasm32")),
-    allow(unused_variables)
-)]
-fn refresh_companies(
-    companies: RwSignal<Vec<Company>>,
-    message: RwSignal<Option<String>>,
-    text: String,
-) {
-    browser_only! {
-        leptos::task::spawn_local(async move {
-            let result = api::post::<Vec<Company>>("/api/registry/companies/search", &Search {text,company_id:None,status:None}).await;
-            if !companies.is_disposed() {
-                match result { Ok(records)=>companies.set(records), Err(error)=>message.set(Some(error)) }
-            }
-        });
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -177,6 +203,7 @@ struct Search {
 
 #[component]
 pub(crate) fn Workers() -> AnyView {
+    let context = expect_context::<WorkingCompany>();
     let companies = RwSignal::new(Vec::<Company>::new());
     let workers = RwSignal::new(Vec::<WorkerRecord>::new());
     let people = RwSignal::new(Vec::<Person>::new());
@@ -192,34 +219,70 @@ pub(crate) fn Workers() -> AnyView {
     let busy = RwSignal::new(false);
     let message = RwSignal::new(None::<String>);
     let query = use_query_map();
-    Effect::new(move |_| refresh_companies(companies, message, String::new()));
-    let search = move || {
+    Effect::new(move |_| {
+        companies.set(context.page.with(|value| {
+            value
+                .as_ref()
+                .map(|page| {
+                    let mut items: Vec<_> =
+                        page.choices.iter().map(|row| row.company.clone()).collect();
+                    if let Some(active) = &page.active {
+                        if !items.iter().any(|row| row.id == active.company.id) {
+                            items.push(active.company.clone());
+                        }
+                    }
+                    items
+                })
+                .unwrap_or_default()
+        }));
+    });
+    let can_read_people = Memo::new(move |_| context.inspect(|page| page.people));
+    let search_people = move || {
         let term = text.get_untracked();
-        let company = filter.get_untracked();
-        let state = status.get_untracked();
-        refresh_workers(workers, message, term.clone(), company, state);
-        if (company.is_none() && state.is_none()) || IdentifierKind::Cpf.normalize(&term).is_some()
+        if can_read_people.get_untracked()
+            && ((filter.get_untracked().is_none() && status.get_untracked().is_none())
+                || IdentifierKind::Cpf.normalize(&term).is_some())
         {
             refresh_people(people, message, term);
         } else {
             people.set(Vec::new());
         }
     };
-    Effect::new(move |_| {
-        let (company_id, cpf) = query.with(|query| {
+    let search = move || {
+        refresh_workers(
+            workers,
+            message,
+            text.get_untracked(),
+            filter.get_untracked(),
+            status.get_untracked(),
+        );
+        search_people();
+    };
+    let worker_query = Memo::new(move |_| {
+        query.with(|query| {
             (
                 query.get("empresa").and_then(|value| value.parse().ok()),
                 query
                     .get("cpf")
                     .and_then(|value| IdentifierKind::Cpf.normalize(&value)),
             )
-        });
+        })
+    });
+    Effect::new(move |_| {
+        let (company_id, cpf) = worker_query.get();
         filter.set(company_id);
         text.set(
             cpf.map(|cpf| format_number(IdentifierKind::Cpf, &cpf))
                 .unwrap_or_default(),
         );
+        open.set(false);
+        person_open.set(false);
+        context.dirty.set(false);
         search();
+    });
+    Effect::new(move |_| {
+        can_read_people.track();
+        search_people();
     });
     let start_link = move |person: Option<Person>| {
         let context = filter.get_untracked().and_then(|id| {
@@ -276,6 +339,7 @@ pub(crate) fn Workers() -> AnyView {
                     Ok(saved)=>{
                         edit.set(WorkerEdit {relationship_id:Some(saved.id),company_id:saved.company_id,input:WorkerInput::default()});
                         input.set(saved.input);
+                        context.dirty.set(false);
                         message.set(Some(if input.with_untracked(|data|data.get(Field::Matricula).is_empty()) {
                             "Vínculo salvo sem matrícula. Revise a identificação antes de associar eventos."
                         } else { "Vínculo salvo." }.into()));
@@ -292,7 +356,7 @@ pub(crate) fn Workers() -> AnyView {
             <p class="lead">"Uma pessoa pode ter mais de um vínculo de trabalho."</p>
             <div class="registry-layout">
                 <section class="payroll-card">
-                    <WorkerFilters text filter status companies search/>
+                    <WorkerFilters text status search/>
                     <ul class="registry-list">
                         {move || workers.get().into_iter().map(|record| {
                             let name=record.person.name.clone().unwrap_or_else(||"Nome não informado".into());
@@ -332,7 +396,11 @@ pub(crate) fn Workers() -> AnyView {
                         </ul>
                     </Show>
                     <div class="payroll-actions">
-                        <button class="primary" type="button" on:click=move |_| start_link(None)>"Novo vínculo"</button>
+                        <Show when=move || context.inspect(|page|
+                            filter.get().map_or(!page.editable.is_empty(), |id|page.editable.contains(&id)))>
+                            <button class="primary" type="button" on:click=move |_| start_link(None)>"Novo vínculo"</button>
+                        </Show>
+                        <Show when=move || context.inspect(|page|page.people)>
                         <button class="registry-secondary" type="button" on:click=move |_| {
                             person_edit.set(PersonEdit {
                                 cpf:IdentifierKind::Cpf.normalize(&text.get_untracked()).unwrap_or_default(),
@@ -341,11 +409,16 @@ pub(crate) fn Workers() -> AnyView {
                             editor_revision.update(|revision| *revision += 1);
                             open.set(false); person_open.set(true);
                         }>"Cadastrar pessoa sem vínculo"</button>
+                        </Show>
                     </div>
                     <Message message/>
                 </section>
                 <Show when=move || open.get()>
-                    <WorkerEditor edit input companies busy save revision=Signal::derive(move || editor_revision.get())/>
+                    <WorkerEditor edit input companies busy save revision=Signal::derive(move || editor_revision.get())
+                        writable=Signal::derive(move || context.inspect(|page| {
+                            let id=edit.with(|edit|edit.company_id);
+                            if id == 0 { !page.editable.is_empty() } else { page.editable.contains(&id) }
+                        }))/>
                 </Show>
                 <Show when=move || person_open.get()>
                     <PersonEditor edit=person_edit busy message search revision=Signal::derive(move || editor_revision.get())/>
@@ -358,9 +431,7 @@ pub(crate) fn Workers() -> AnyView {
 #[component]
 fn WorkerFilters(
     text: RwSignal<String>,
-    filter: RwSignal<Option<i64>>,
     status: RwSignal<Option<Status>>,
-    companies: RwSignal<Vec<Company>>,
     search: impl Fn() + Clone + Send + Sync + 'static,
 ) -> AnyView {
     view! {
@@ -368,13 +439,6 @@ fn WorkerFilters(
             <label class="payroll-field">"Buscar trabalhador"
                 <input placeholder="Nome, CPF ou matrícula" prop:value=move || text.get()
                     on:input=move |event|text.set(event_target_value(&event))/>
-            </label>
-            <label class="payroll-field">"Empresa"
-                <select prop:value=move || filter.get().map(|id|id.to_string()).unwrap_or_default()
-                    on:change=move |event| filter.set(event_target_value(&event).parse().ok())>
-                    <option value="">"Todas"</option>
-                    {move || company_options(companies.get(),false)}
-                </select>
             </label>
             <label class="payroll-field">"Situação"
                 <select on:change=move |event|status.set(Status::from_key(&event_target_value(&event)))>
@@ -466,7 +530,9 @@ fn WorkerEditor(
     busy: RwSignal<bool>,
     save: impl Fn(leptos::ev::SubmitEvent) + Clone + 'static,
     revision: Signal<u64>,
+    writable: Signal<bool>,
 ) -> AnyView {
+    let context = expect_context::<WorkingCompany>();
     let chosen = move || {
         companies.with(|companies| {
             companies
@@ -476,8 +542,10 @@ fn WorkerEditor(
         })
     };
     view! {
-        <form class="payroll-card" method="post" on:submit=save>
+        <form class="payroll-card" method="post" on:submit=save
+            on:input=move |_| if writable.get_untracked() { context.dirty.set(true); }>
             <h2>"Dados da pessoa e do vínculo"</h2>
+            <fieldset class="context-fields" disabled=move || !writable.get()>
             <div class="payroll-fields">
                 <label class="payroll-field">"Empresa"
                     <select required prop:value=move || edit.with(|e|if e.company_id==0 {String::new()} else {e.company_id.to_string()})
@@ -521,7 +589,10 @@ fn WorkerEditor(
             </div>
             <p class="payroll-help">"Preencha a matrícula quando o vínculo tiver uma. A identificação por CPF não associa vínculos automaticamente."</p>
             <WorkerFields input include_employer=false changed=RwSignal::new(false) revision/>
-            <button class="primary" disabled=move || busy.get()>"Salvar vínculo"</button>
+            <Show when=move || writable.get()>
+                <button class="primary" disabled=move || busy.get()>"Salvar vínculo"</button>
+            </Show>
+            </fieldset>
         </form>
     }.into_any()
 }

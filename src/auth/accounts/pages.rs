@@ -278,9 +278,6 @@ async fn render_users(
     let more = users.len() > PAGE_SIZE as usize;
     users.truncate(PAGE_SIZE as usize);
     let ids: Vec<_> = users.iter().map(|row| row.id).collect();
-    let companies:Vec<(i64,String)>=sqlx::query_as(
-        "SELECT id,legal_name FROM core.companies WHERE id=ANY($1) ORDER BY legal_name,id LIMIT 500",
-    ).bind(&scope).fetch_all(&service.pool).await?;
     let grants: Vec<(Uuid, i64, String, String)> = sqlx::query_as(
         "SELECT r.user_id,r.company_id,c.legal_name,r.role FROM auth.company_roles r
          JOIN core.companies c ON c.id=r.company_id WHERE r.user_id=ANY($1) AND c.id=ANY($2)
@@ -305,7 +302,7 @@ async fn render_users(
         option(&mut search, value, label, value == status);
     }
     search.push_str("</select></label><button>Buscar</button></form>");
-    let mut body = user_body(users, companies, grants, retry, &search);
+    let mut body = user_body(users, grants, retry, &search);
     body.push_str(&pagination(
         "/administracao/usuarios",
         &format!("&amp;q={}&amp;status={status}", url_value(q)),
@@ -322,7 +319,6 @@ async fn render_users(
 
 fn user_body(
     users: Vec<UserRow>,
-    companies: Vec<(i64, String)>,
     grants: Vec<(Uuid, i64, String, String)>,
     retry: Option<(&super::administration::AdminEdit, &str)>,
     search: &str,
@@ -337,18 +333,10 @@ fn user_body(
     let selected_role = draft
         .and_then(|entry| entry.initial_role.as_deref())
         .unwrap_or("");
-    let selected_company = draft
-        .and_then(|entry| entry.initial_company.as_deref())
-        .and_then(|id| id.parse::<i64>().ok());
     let mut body = format!(
-        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Nome de usuário <input name="login" value="{login_value}" required minlength="3" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{{2,127}}"></label><label>Perfil inicial <select name="initial_role">"#,
+        r#"{alert}<h2>Criar conta</h2><form method="post"><label>Nome de usuário <input name="login" value="{login_value}" required minlength="3" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{{2,127}}"></label><label>Perfil da plataforma <select name="initial_role">"#,
     );
-    for (role, label) in [
-        ("", "Sem permissão inicial"),
-        ("operator", "Operador"),
-        ("viewer", "Leitor"),
-        ("administrator", "Administrador"),
-    ] {
+    for (role, label) in [("", "Conta padrão"), ("administrator", "Administrador")] {
         let selected = if role == selected_role {
             " selected"
         } else {
@@ -356,21 +344,7 @@ fn user_body(
         };
         write!(body, r#"<option value="{role}"{selected}>{label}</option>"#).expect("String");
     }
-    body.push_str(r#"</select></label><label>Empresa para Operador ou Leitor <select name="initial_company"><option value="">Selecione</option>"#);
-    for (id, name) in &companies {
-        let selected = if Some(*id) == selected_company {
-            " selected"
-        } else {
-            ""
-        };
-        write!(
-            body,
-            r#"<option value="{id}"{selected}>{}</option>"#,
-            escape(name)
-        )
-        .expect("String");
-    }
-    body.push_str(r#"</select></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2><p>O acesso depende das permissões registradas no perfil e dos vínculos por empresa.</p>"#);
+    body.push_str(r#"</select></label><button name="action" value="create">Criar e gerar código</button></form><h2>Usuários cadastrados</h2><p>Conceda perfis empresariais em Acesso às empresas.</p>"#);
     body.push_str(search);
     if users.is_empty() {
         body.push_str("<p>Nenhuma conta encontrada nesta página.</p>");
@@ -398,22 +372,6 @@ fn user_body(
         };
         let administrator = selected("administrator");
         let maintenance = selected("maintenance");
-        let operator = selected("operator");
-        let viewer = selected("viewer");
-        let mut options = String::new();
-        for (company, name) in &companies {
-            let choice = if current.and_then(|entry| entry.company) == Some(*company) {
-                " selected"
-            } else {
-                ""
-            };
-            write!(
-                options,
-                r#"<option value="{company}"{choice}>{}</option>"#,
-                escape(name)
-            )
-            .expect("String");
-        }
         let status = if disabled {
             "Desabilitado"
         } else if enrolled {
@@ -446,9 +404,8 @@ fn user_body(
         if assignments == 0 {
             body.push_str("<li>Nenhum vínculo direto visível.</li>");
         }
-        write!(body,r#"</ul><p>Criada em {created} · Último acesso: {} · {}</p><p><a href="/administracao/funcoes?user={id}">Permissões efetivas</a> · <a href="/administracao/empresas?user={id}">Consultar vínculos</a></p>"#,
+        write!(body,r#"</ul><p>Criada em {created} · Último acesso: {} · {}</p><p><a href="/administracao/funcoes?user={id}">Permissões efetivas</a> · <a href="/administracao/empresas?user={id}">Acesso às empresas</a></p>"#,
             escape(signed_in.as_deref().unwrap_or("Sem registro")),if rotation && enrolled { "Troca de senha pendente" } else { "Sem troca obrigatória pendente" }).unwrap();
-        write!(body,r#"<form method="post"><input type="hidden" name="user" value="{id}"><label>Empresa <select name="company" required>{options}</select></label><label>Perfil <select name="role"><option value="operator"{operator}>Operador</option><option value="viewer"{viewer}>Leitor</option></select></label><button name="action" value="grant_company">Conceder</button><button name="action" value="remove_company">Remover</button></form>"#).expect("String");
         body.push_str("</details>");
     }
     body.push_str(&help_link("usuarios"));

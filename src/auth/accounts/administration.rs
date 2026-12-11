@@ -90,42 +90,31 @@ async fn assign_initial_role(
     user: Uuid,
     input: &AdminEdit,
 ) -> Result<()> {
-    let company = input
+    if input
         .initial_company
         .as_deref()
-        .filter(|value| !value.is_empty());
-    let role = input.initial_role.as_deref().unwrap_or("");
-    let (action, company) = match role {
-        "" if company.is_none() => return Ok(()),
-        "administrator" if company.is_none() => {
+        .is_some_and(|value| !value.is_empty())
+        || input.company.is_some()
+    {
+        return Err(Error::Input);
+    }
+    match input.initial_role.as_deref().unwrap_or("") {
+        "" => return Ok(()),
+        "administrator" => {
             sqlx::query("INSERT INTO auth.global_roles(user_id,role) VALUES($1,'administrator')")
                 .bind(user)
                 .execute(&mut **tx)
                 .await?;
-            ("grant_global", None)
-        }
-        "operator" | "viewer" => {
-            let company = company
-                .and_then(|value| value.parse::<i64>().ok())
-                .ok_or(Error::Input)?;
-            who.company_tx(tx, "companies.access", company).await?;
-            sqlx::query("INSERT INTO auth.company_roles(user_id,company_id,role) VALUES($1,$2,$3)")
-                .bind(user)
-                .bind(company)
-                .bind(role)
-                .execute(&mut **tx)
-                .await?;
-            ("grant_company", Some(company))
         }
         _ => return Err(Error::Input),
-    };
+    }
     audit_change(
         tx,
         who,
-        action,
+        "grant_global",
         "user",
         Some(user.to_string()),
-        company,
+        None,
         None,
     )
     .await?;

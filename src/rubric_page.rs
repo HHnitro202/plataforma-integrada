@@ -341,16 +341,15 @@ pub(crate) fn RubricPage() -> AnyView {
         busy: RwSignal::new(false),
         message: RwSignal::new(None),
     };
-    #[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
-    let route = leptos_router::hooks::use_query_map();
+    let context = expect_context::<crate::working_company::WorkingCompany>();
     Effect::new(move |_| {
         browser_only! {
-            let requested = route.with_untracked(|m| m.get("empresa").and_then(|value|value.parse::<i64>().ok()));
+
             s.task(async move {
                 s.options().await?;
                 let companies: Vec<CompanyOption> = api::get("/api/esocial/consulta/empresas").await?;
                 if s.companies.is_disposed() {return Ok(());}
-                if let Some(id) = requested.filter(|id|companies.iter().any(|company|company.id==*id)) {s.company.set(id);}
+
                 s.companies.set(companies);
                 s.rows().await?;
                 s.links().await?;
@@ -358,6 +357,25 @@ pub(crate) fn RubricPage() -> AnyView {
                 Ok(())
             });
         }
+    });
+    Effect::watch(
+        move || context.active(),
+        move |selected, _, _| {
+            let id = selected.unwrap_or_default();
+            if id != s.company.get_untracked() {
+                s.company.set(id);
+                s.rules.set(CompanyRules::default());
+                s.observed.set(Vec::new());
+                s.focus_assignment.set(None);
+                browser_only! { if id > 0 { s.task(async move { s.company_rules().await }); } }
+            }
+        },
+        false,
+    );
+    Effect::new(move |_| {
+        context
+            .dirty
+            .set(!s.draft.with(BTreeMap::is_empty) || s.preview.with(Option::is_some));
     });
     view! {
         <section class="content registry-page rubric-workspace">

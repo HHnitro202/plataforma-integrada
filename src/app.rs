@@ -1,9 +1,10 @@
 use crate::app_shell::{AppFrame, Screen, ShellSession, STYLESHEET};
+use crate::working_company::WorkingCompany;
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Stylesheet, Title};
 use leptos_router::{
     components::{Outlet, ParentRoute, Route, Router, Routes},
-    hooks::use_location,
+    hooks::{use_location, use_query_map},
     path, StaticSegment,
 };
 
@@ -103,8 +104,17 @@ fn PlatformLayout() -> impl IntoView {
     provide_context(session);
     let screen = Signal::derive(move || pathname.with(|path| Screen::from_path(path)));
 
+    let query = use_query_map();
+    let requested = Signal::derive(move || {
+        query.with(|query| query.get("empresa").and_then(|value| value.parse().ok()))
+    });
+    let context = WorkingCompany::new(
+        Signal::derive(move || screen.get().and_then(Screen::company_area)),
+        requested,
+    );
+    provide_context(context);
     view! {
-        <AppFrame screen session>
+        <AppFrame screen session context>
             <Outlet/>
         </AppFrame>
     }

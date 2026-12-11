@@ -54,18 +54,31 @@ pub async fn companies(
     id: Option<i64>,
     scope: Option<&[i64]>,
 ) -> Result<Vec<Company>> {
+    companies_page(conn, search, id, scope, 0, 100).await
+}
+
+pub(super) async fn companies_page(
+    conn: &mut PgConnection,
+    search: &str,
+    id: Option<i64>,
+    scope: Option<&[i64]>,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<Company>> {
     let rows = sqlx::query_as::<_, CompanyRow>(
         "SELECT c.id,c.legal_name,i.kind,i.number FROM core.companies c
          LEFT JOIN core.company_identifiers i ON i.company_id=c.id
          WHERE ($4::bigint[] IS NULL OR c.id=ANY($4)) AND ($1::bigint IS NULL OR c.id=$1) AND
          ($2='' OR strpos(lower(c.legal_name),lower($2))>0 OR strpos(i.number,$3)>0 OR EXISTS
           (SELECT 1 FROM core.establishments e WHERE e.company_id=c.id AND strpos(e.number,$3)>0))
-         ORDER BY c.legal_name,c.id LIMIT 100",
+         ORDER BY c.legal_name,c.id LIMIT $5 OFFSET $6",
     )
     .bind(id)
     .bind(search)
     .bind(identifier_search_key(search))
     .bind(scope)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&mut *conn)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();

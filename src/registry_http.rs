@@ -105,6 +105,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         }
     });
     Router::new()
+        .route("/api/working-companies", post(working_companies))
         .route("/api/registry/companies/search", post(list_companies))
         .route("/api/registry/companies", post(save_company))
         .route("/api/registry/workers/search", post(list_workers))
@@ -133,6 +134,74 @@ struct Search {
     text: String,
     company_id: Option<i64>,
     status: Option<Status>,
+}
+
+async fn working_companies(
+    State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
+    Json(request): Json<crate::working_company::Search>,
+) -> Result<Json<crate::working_company::Page>> {
+    use crate::working_company::{Choice, Page};
+    const SIZE: i64 = 25;
+    if request.text.len() > 300 || request.offset < 0 || request.offset % SIZE != 0 {
+        return Err(Problem::input("Confira os filtros da busca de empresas."));
+    }
+    let (scope, writes, exports, create, people, rubrics) = tokio::try_join!(
+        who.company_scope(&state.pool, request.area.permission(), true),
+        who.company_scope(&state.pool, "registry.write", true),
+        who.company_scope(&state.pool, "payroll.export", true),
+        who.has_global(&state.pool, "companies.create"),
+        who.has_global(&state.pool, "people.identity"),
+        who.has_global(&state.pool, "rubrics.manage"),
+    )?;
+    if !scope.authorized() && !(request.area == crate::working_company::Area::Registry && create) {
+        return Err(auth::Error::Denied.into());
+    }
+    let mut conn = state.pool.acquire().await?;
+    let choice = |company: platform_core::registry::Company| Choice {
+        edit: writes.ids.contains(&company.id),
+        export: exports.ids.contains(&company.id),
+        company,
+    };
+    let mut companies = repository::companies_page(
+        &mut conn,
+        request.text.trim(),
+        None,
+        scope.filter(),
+        request.offset,
+        SIZE + 1,
+    )
+    .await?;
+    let more = companies.len() > SIZE as usize;
+    companies.truncate(SIZE as usize);
+    let active = match request.company {
+        Some(id) => repository::companies_page(&mut conn, "", Some(id), scope.filter(), 0, 1)
+            .await?
+            .pop(),
+        None if request.area == crate::working_company::Area::Payroll && scope.ids.len() == 1 => {
+            repository::companies_page(
+                &mut conn,
+                "",
+                scope.ids.first().copied(),
+                scope.filter(),
+                0,
+                1,
+            )
+            .await?
+            .pop()
+        }
+        None => None,
+    }
+    .map(choice);
+    Ok(Json(Page {
+        choices: companies.into_iter().map(choice).collect(),
+        active,
+        more,
+        create,
+        people,
+        rubrics,
+        editable: writes.ids,
+    }))
 }
 
 async fn list_companies(

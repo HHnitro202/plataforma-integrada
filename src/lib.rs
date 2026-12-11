@@ -26,6 +26,7 @@ pub mod registry_http;
 #[cfg(feature = "ssr")]
 pub mod rubric_http;
 mod rubric_page;
+mod working_company;
 
 #[cfg(feature = "hydrate")]
 #[wasm_bindgen::prelude::wasm_bindgen]

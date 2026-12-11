@@ -21,6 +21,8 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
             return who.global(db, "audit.read").await
         }
         "/api/platform-status" | "/api/admin-console-access" => return Ok(()),
+        "/empresas" if who.has_global(db, "companies.create").await? => return Ok(()),
+        "/api/working-companies" => return Ok(()),
         "/empresas"
         | "/departamento-pessoal/trabalhadores"
         | "/api/registry/companies/search"
@@ -76,7 +78,7 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
         }
         _ => return Err(Error::Denied),
     };
-    if !who.scope(db, needs).await?.is_empty() {
+    if who.can_use_company_permission(db, needs).await? {
         Ok(())
     } else if path == "/api/registry/companies" {
         who.global(db, "companies.create").await
@@ -88,10 +90,13 @@ pub async fn authorize(db: &PgPool, who: &Principal, method: &Method, path: &str
 async fn maintenance(db: &PgPool, who: &Principal) -> Result<()> {
     who.global(db, "users.manage").await?;
     who.global(db, "legacy.maintenance").await?;
-    let scope = who.scope(db, "imports.submit").await?;
+    let scope = who.company_scope(db, "imports.submit", true).await?;
+    if !scope.authorized() {
+        return Err(Error::Denied);
+    }
     let covers_registry: bool =
         sqlx::query_scalar("SELECT NOT EXISTS (SELECT FROM core.companies WHERE NOT(id=ANY($1)))")
-            .bind(scope)
+            .bind(scope.ids)
             .fetch_one(db)
             .await?;
     covers_registry.then_some(()).ok_or(Error::Denied)

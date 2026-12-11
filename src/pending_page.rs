@@ -52,6 +52,8 @@ struct Screen {
 
 #[component]
 pub(crate) fn PendingPage() -> AnyView {
+    #[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
+    let context = expect_context::<crate::working_company::WorkingCompany>();
     let queue = RwSignal::new(None::<Queue>);
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(false);
@@ -61,13 +63,20 @@ pub(crate) fn PendingPage() -> AnyView {
         update: RwSignal::new(None),
     };
     browser_only! {
+        Effect::watch(move || context.active(), move |_,_,_| {
+            queue.set(None);
+            screen.offset.set(0);
+            screen.refresh.update(|n|*n+=1);
+        }, false);
         Effect::new(move |_| {
+            let company = context.active();
             let update = screen.refresh.get();
             let offset = screen.offset.get();
             loading.set(true);
             error.set(None);
             leptos::task::spawn_local(async move {
-                let result = api::get(&format!("/api/esocial/pendencias?offset={offset}")).await;
+                let company = company.map(|id| format!("&empresa={id}")).unwrap_or_default();
+                let result = api::get(&format!("/api/esocial/pendencias?offset={offset}{company}")).await;
                 if queue.is_disposed() || offset != screen.offset.get_untracked()
                     || update != screen.refresh.get_untracked() { return; }
                 loading.set(false);

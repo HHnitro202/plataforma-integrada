@@ -1,3 +1,4 @@
+use crate::working_company::WorkingCompany;
 use crate::{
     consultation_period::{period_problem, PeriodOptions},
     esocial::{currency, number},
@@ -5,8 +6,6 @@ use crate::{
 };
 use leptos::prelude::*;
 use leptos_router::components::A;
-#[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
-use leptos_router::hooks::use_query_map;
 use module_esocial::rubrics::Options;
 use module_esocial::{consultation::*, model::Decimal, registry::Status};
 use platform_core::identifier::IdentifierKind;
@@ -26,7 +25,7 @@ struct Screen {
     query: RwSignal<Query>,
     applied: RwSignal<Option<Query>>,
     result: RwSignal<Option<Report>>,
-    companies: RwSignal<Vec<CompanyOption>>,
+    context: WorkingCompany,
     period_options: RwSignal<PeriodOptions>,
     percentage: RwSignal<String>,
     error: RwSignal<Option<String>>,
@@ -141,9 +140,13 @@ impl Screen {
             self.period_request.set(request);
             self.busy.set(false);
             self.report_failed.set(false);
-            self.query.set(Query {
-                company_id,
-                ..Query::default()
+            self.query.update(|query| {
+                query.company_id = company_id;
+                query.catalog_id = None;
+                query.profile_id = None;
+                query.overrides.clear();
+                query.worker = None;
+                query.page = 1;
             });
             self.applied.set(None);
             self.result.set(None);
@@ -280,7 +283,7 @@ pub(crate) fn ConsultationPage() -> AnyView {
         query: RwSignal::new(Query::default()),
         applied: RwSignal::new(None),
         result: RwSignal::new(None),
-        companies: RwSignal::new(Vec::new()),
+        context: expect_context(),
         period_options: RwSignal::new(PeriodOptions::default()),
         percentage: RwSignal::new(String::new()),
         error: RwSignal::new(None),
@@ -295,34 +298,27 @@ pub(crate) fn ConsultationPage() -> AnyView {
         rules_open: RwSignal::new(false),
         catalog_options: RwSignal::new(Options::default()),
     };
-    #[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
-    let route = use_query_map();
     Effect::new(move |_| {
         browser_only! {
-            let requested = route.with_untracked(|params| params.get("empresa").and_then(|id| id.parse::<i64>().ok()));
             leptos::task::spawn_local(async move {
                 let options = api::get("/api/esocial/rubricas").await;
                 if screen.catalog_options.is_disposed() { return; }
                 match options { Ok(options) => screen.catalog_options.set(options), Err(error) => screen.error.set(Some(error)) }
             });
-            leptos::task::spawn_local(async move {
-                let result = api::get::<Vec<CompanyOption>>("/api/esocial/consulta/empresas").await;
-                if screen.companies.is_disposed() { return; }
-                match result {
-                    Ok(companies) => {
-                        let initial = requested.filter(|id| companies.iter().any(|company| company.id == *id));
-                        screen.companies.set(companies);
-                        if let Some(id) = initial { screen.company(id); }
-                    }
-                    Err(error) => screen.error.set(Some(error)),
-                }
-            });
+        }
+    });
+    Effect::new(move |_| {
+        let selected = screen.context.active().unwrap_or_default();
+        if selected != screen.query.with_untracked(|query| query.company_id) {
+            screen.company(selected);
         }
     });
     view! {
         <section class="content registry-page consultation-page">
             <div class="section-head"><h1>"Consulta de horas extras"</h1>
-                <A href=move || { let id=screen.query.with(|q|q.company_id); if id>0 {format!("/esocial/rubricas?empresa={id}")} else {"/esocial/rubricas".into()} }>"Gerenciar catálogos e perfis"</A>
+                <Show when=move || screen.context.inspect(|page| page.rubrics)>
+                    <A href=move || crate::working_company::scoped_path("/esocial/rubricas", screen.context.active())>"Gerenciar catálogos e perfis"</A>
+                </Show>
             </div>
             <Filters screen/>
             {move || screen.error.get().map(|error| view!{<p role="alert" class="notice">{error}</p>})}
@@ -342,16 +338,6 @@ fn Filters(screen: Screen) -> AnyView {
     view! {
         <form class="payroll-card" on:submit=move |event| {event.prevent_default(); screen.consult();}>
             <div class="payroll-fields">
-                <label class="payroll-field">"Empresa"
-                    <select required
-                        prop:value=move || query.with(|q| if q.company_id > 0 { q.company_id.to_string() } else { String::new() })
-                        on:change=move |event| screen.company(event_target_value(&event).parse().unwrap_or(0))>
-                        <option value="" prop:selected=move ||query.with(|q|q.company_id==0)>"Selecione"</option>
-                        {move || screen.companies.get().into_iter().map(|company| view! {
-                            <option value=company.id.to_string() prop:selected=move ||query.with(|q|q.company_id==company.id)>{company.name}</option>
-                        }).collect_view()}
-                    </select>
-                </label>
                 <PeriodPicker screen/>
                 <label class="payroll-field">"Competência inicial"
                     <input type="month" required disabled=move ||screen.period_busy.get()
@@ -404,7 +390,7 @@ fn Filters(screen: Screen) -> AnyView {
                 } else { None }
             }.into_view()}
             <div class="payroll-actions">
-                <button type="submit" class="primary" disabled=move || screen.period_busy.get()>"Consultar"</button>
+                <button type="submit" class="primary" disabled=move || screen.period_busy.get() || query.with(|q|q.company_id == 0)>"Consultar"</button>
                 <button type="button" class="registry-secondary" disabled=move || screen.period_busy.get()
                     title="Mantém a empresa e o período"
                     on:click=move |_|screen.clear()>"Limpar filtros"</button>
@@ -728,6 +714,7 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
     let page = report.page;
     let page_count = report.page_count;
     let company = report.company.name.clone();
+    let company_id = report.company.id;
     let pending = report.pending_company;
     let applied = screen.applied.get_untracked();
     let missing_periods = report
@@ -743,11 +730,13 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
         <section class="payroll-card registry-step">
             <div class="section-head">
                 <h2>{company}</h2>
+                <Show when=move || screen.context.inspect(|page|page.active.as_ref().is_some_and(|row|row.export))>
                 <button type="button" class="registry-secondary" disabled=move ||screen.export_busy.get()
                     title="Exporta todos os resultados com os filtros aplicados"
                     on:click=move |_|screen.export()>
                     {move ||if screen.export_busy.get() {"Gerando XLSX…"} else {"Exportar XLSX"}}
                 </button>
+                </Show>
             </div>
             <div class="consultation-applied">
                 <strong>"Filtros aplicados"</strong>
@@ -775,8 +764,10 @@ fn Results(screen: Screen, report: Report) -> impl IntoView {
                 entry.profile.as_deref().unwrap_or("Perfil não definido"),entry.first,entry.last)}</p>}).collect_view()}
             {report.unclassified.then(||view!{<details class="consultation-rules notice">
                 <summary>"Rubricas a revisar. Os resultados são parciais."</summary>
-                <p><A href=format!("/esocial/rubricas?empresa={}",report.company.id)>"Revisar catálogo e perfil"</A>
-                    " ou use as inclusões temporárias desta consulta."</p>
+                <p><Show when=move || screen.context.inspect(|page|page.rubrics)>
+                    <A href=format!("/esocial/rubricas?empresa={company_id}")>"Revisar catálogo e perfil"</A>
+                    " ou "
+                    </Show>"use as inclusões temporárias desta consulta."</p>
                 <ul>{report.classification_issues.iter().map(|issue|view!{
                     <li>{rubric_label(&issue.key,issue.reason.label())} " · " {issue.periods.join(", ")}</li>
                 }).collect_view()}</ul>

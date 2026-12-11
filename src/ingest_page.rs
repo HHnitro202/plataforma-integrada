@@ -664,6 +664,8 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
     let state = outcome(&job);
     let recover_id = job.id.clone();
     let cadastral_id = job.id.clone();
+    let session = expect_context::<Signal<crate::app_shell::ShellSession>>();
+    let maintenance = move || session.with(|shell| shell.allows(crate::app_shell::Screen::Import));
     let retry_id = job.id.clone();
     let details_id = job.id.clone();
     let completed = job.state == "completed";
@@ -740,17 +742,17 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
                         {move || report.get().map(|publication|view!{<PublicationDetails publication new legacy=job.publication.is_none()/>})}
                     </details>
                 })}
-                {(job.retained && !job.cadastral_only).then(|| view! {
+                {(maintenance() && job.retained && !job.cadastral_only).then(|| view! {
                     <button type="button" class="registry-secondary" on:click=move |_| {
                         browser_only! { run_action(&recover_id,"reprocess",message); }
                     }>"Reprocessar importação"</button>
                 })}
-                {(job.retained && !job.cadastral_only).then(||view!{
+                {(maintenance() && job.retained && !job.cadastral_only).then(||view!{
                     <button type="button" class="registry-secondary" on:click=move |_| {
                         browser_only! { run_action(&cadastral_id,"cadastral-backfill",message); }
                     }>"Recuperar cadastro do eSocial"</button>
                 })}
-                {(job.can_retry && !job.retained && job.source_bytes.is_none()).then(||view!{
+                {(maintenance() && job.can_retry && !job.retained && job.source_bytes.is_none()).then(||view!{
                     <button type="button" class="registry-secondary" on:click=move |_| {
                         browser_only! { run_action(&retry_id,"retry",message); }
                     }>"Tentar novamente"</button>

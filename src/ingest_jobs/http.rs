@@ -640,11 +640,11 @@ async fn check_job(
     unpublished: bool,
 ) -> Result<(), Problem> {
     let scope = who
-        .scope(&state.pool, permission)
+        .company_scope(&state.pool, permission, true)
         .await
         .map_err(|_| Problem::unavailable())?;
-    if scope.is_empty()
-        || !db::job_access(&state.pool, id, who.user_id, &scope, unpublished).await?
+    if !scope.authorized()
+        || !db::job_access(&state.pool, id, who.user_id, &scope.ids, unpublished).await?
     {
         return Err(Problem(StatusCode::FORBIDDEN, "job_access_denied"));
     }

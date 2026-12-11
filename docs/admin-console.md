@@ -22,9 +22,9 @@ Toda escrita usa a proteção CSRF existente. Nas atribuições em lote, o servi
 
 ## Guia de operação
 
-1. Crie a conta em **Usuários**. Entregue o código de ativação por um canal seguro.
+1. Em **Usuários**, crie uma **Conta padrão** ou um **Administrador**. A conta padrão pode ser criada com o cadastro de empresas vazio. Entregue o código de ativação por um canal seguro.
 2. Use **Acesso às empresas** para localizar a conta ou a empresa. Escolha Leitor ou Operador e revise o resultado após salvar.
-3. Abra **Permissões efetivas** na ficha da conta para ver cada permissão e a função que a concede. As funções existentes são consultáveis na matriz e definidas no banco. O modelo vigente permite que permissões explícitas em uma função global cubram todas as empresas. A migração 0017 retira as permissões de folha incluídas no perfil global de Administrador pela migração 0015. Atribuições existentes por empresa continuam válidas. Para consultar ou exportar dados de folha, associe explicitamente o perfil adequado à empresa.
+3. Abra **Permissões efetivas** na ficha da conta para ver cada permissão e a função que a concede. As funções existentes são consultáveis na matriz e definidas no banco. O modelo vigente permite que permissões explícitas em uma função global cubram todas as empresas. A migração 0018 restaura todas as permissões da aplicação para o Administrador global, incluindo Manutenção. Essa atribuição cobre empresas atuais e futuras, inclusive quando o cadastro ainda está vazio. Para contas padrão, conceda Operador ou Leitor por empresa em **Acesso às empresas**.
 4. Recupere uma conta por meio da ação **Gerar código de recuperação**. Use **Sessões** para revogar uma sessão específica e a ficha de usuário para revogar todas.
 5. Consulte **Processamentos** para identificar a fase e o erro. A aprovação de manutenção continua sendo uma operação do servidor. Use o histórico do eSocial para as ações permitidas à sua conta.
 6. Em **Auditoria**, filtre por data, autor, código da ação, resultado, recurso ou empresa. Abra um evento para copiar sua referência. Eventos com escopo desconhecido ficam fora da consulta.
@@ -41,7 +41,7 @@ Toda escrita usa a proteção CSRF existente. Nas atribuições em lote, o servi
 
 Compile o frontend e o servidor pelo fluxo usual (`cargo leptos build`). A aplicação suporta os modos HTTP direto, HTTPS nativo e proxy confiável já configurados. Mantenha a mesma configuração e as credenciais dedicadas ao processador. O administrador inicial continua sendo provisionado em console protegido com `platform-web --provision-admin NOME_DE_USUARIO`. Acompanhe o procedimento de recuperação na documentação de identidade.
 
-A migração 0017 atualiza as permissões dos administradores existentes. Aplique-a com a conta proprietária antes de publicar o binário. Para reverter a interface, restaure o binário e o frontend anteriores. Mantenha as permissões mais restritas e trate qualquer mudança posterior por uma migração revisada. Alterações de cadastro, atribuições e revogações realizadas no console continuam no banco e na trilha de auditoria.
+A migração aditiva 0018 atualiza as permissões dos administradores existentes. Aplique-a com a conta proprietária e publique o binário e os assets da mesma compilação para que a navegação aceite a autorização global no cadastro vazio. Para reverter a interface, restaure o binário e o frontend anteriores. Em migrações futuras que adicionarem permissões à aplicação, inclua a concessão correspondente ao papel `administrator`. As concessões da 0018 continuam no banco após reverter o binário. Para reverter também a política, use uma migração compensatória revisada e aprovada. Alterações de cadastro, atribuições e revogações realizadas no console continuam no banco e na trilha de auditoria.
 
 ## Verificação em ambiente descartável
 
