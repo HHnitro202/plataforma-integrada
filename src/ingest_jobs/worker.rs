@@ -360,30 +360,24 @@ async fn import(
             .map_err(|_| AttemptError::database())?;
         *database += at.elapsed();
     }
-    let cadastral_only = job.cadastral_only;
+    let mode = job.source_mode();
     let (send, mut receive) = mpsc::channel::<(Vec<SourceDocument>, Progress)>(2);
     let parse = tokio::task::spawn_blocking(move || {
         let mut buffer = Vec::with_capacity(BATCH);
         let mut buffered_bytes = 0;
-        let progress = index_source(
-            file,
-            limit,
-            &scratch,
-            cadastral_only,
-            |document, progress| {
-                buffered_bytes += document.xml_bytes as usize;
-                buffer.push(document);
-                if buffer.len() >= BATCH || buffered_bytes >= 2 * 1024 * 1024 {
-                    send.blocking_send((
-                        std::mem::replace(&mut buffer, Vec::with_capacity(BATCH)),
-                        progress,
-                    ))
-                    .map_err(|_| anyhow::anyhow!("import receiver stopped"))?;
-                    buffered_bytes = 0;
-                }
-                Ok(())
-            },
-        )?;
+        let progress = index_source(file, limit, &scratch, mode, |document, progress| {
+            buffered_bytes += document.xml_bytes as usize;
+            buffer.push(document);
+            if buffer.len() >= BATCH || buffered_bytes >= 2 * 1024 * 1024 {
+                send.blocking_send((
+                    std::mem::replace(&mut buffer, Vec::with_capacity(BATCH)),
+                    progress,
+                ))
+                .map_err(|_| anyhow::anyhow!("import receiver stopped"))?;
+                buffered_bytes = 0;
+            }
+            Ok(())
+        })?;
         if !buffer.is_empty() {
             send.blocking_send((buffer, progress))
                 .map_err(|_| anyhow::anyhow!("import receiver stopped"))?;

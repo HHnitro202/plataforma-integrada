@@ -75,16 +75,24 @@ pub fn index<R: Read + Seek>(
     scratch: &Path,
     record: impl FnMut(SourceDocument, Progress) -> Result<()>,
 ) -> Result<Progress> {
-    index_source(source, raw_limit, scratch, false, record)
+    index_source(source, raw_limit, scratch, SourceMode::Full, record)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceMode {
+    Full,
+    Cadastral,
+    Absences,
 }
 
 pub fn index_source<R: Read + Seek>(
     source: R,
     raw_limit: u64,
     scratch: &Path,
-    cadastral_only: bool,
+    mode: SourceMode,
     mut record: impl FnMut(SourceDocument, Progress) -> Result<()>,
 ) -> Result<Progress> {
+    let cadastral_only = mode != SourceMode::Full;
     let mut remuneration = 0;
     let mut recognized = 0;
     let inventory = visit_persistent(source, raw_limit, scratch, |bytes, inventory| {
@@ -116,7 +124,15 @@ pub fn index_source<R: Read + Seek>(
         let cadastral = metadata
             .as_ref()
             .and_then(|metadata| crate::cadastral::parse(xml.root_element(), metadata, &xml_hash));
-        if cadastral_only && cadastral.is_none() {
+        if mode == SourceMode::Absences
+            && cadastral
+                .as_ref()
+                .is_none_or(|event| event.event != crate::cadastral::EventType::Absence)
+            || mode == SourceMode::Cadastral
+                && cadastral
+                    .as_ref()
+                    .is_none_or(|event| event.event == crate::cadastral::EventType::Absence)
+        {
             return Ok(());
         }
         let business = if cadastral_only {

@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+#[cfg(feature = "ssr")]
+pub mod absence_http;
 pub mod app;
 mod app_shell;
 #[cfg(feature = "ssr")]

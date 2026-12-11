@@ -1,4 +1,7 @@
 //! Allowlisted worker evidence and receipt scope for the cadastral projection.
+mod absence;
+pub use absence::{reconcile_periods, Absence, AbsencePeriod};
+
 use crate::{
     business::{self, Authority, Decision, Header, Kind},
     ingestion::{child, employer_number, field, identifier_text, path, EventMetadata},
@@ -17,6 +20,7 @@ pub enum EventType {
     PersonalChange,
     ContractChange,
     Termination,
+    Absence,
 }
 
 impl EventType {
@@ -26,6 +30,7 @@ impl EventType {
             Self::PersonalChange => "2205",
             Self::ContractChange => "2206",
             Self::Termination => "2299",
+            Self::Absence => "2230",
         }
     }
 }
@@ -52,6 +57,8 @@ pub struct Evidence {
     pub birth: Option<NaiveDate>,
     pub termination: Option<NaiveDate>,
     pub contract: Contract,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence: Option<Absence>,
 }
 
 fn plain(node: Option<Node<'_, '_>>, label: &str, max: usize) -> Option<String> {
@@ -125,11 +132,13 @@ pub(crate) fn parse(root: Node<'_, '_>, meta: &EventMetadata, hash: &str) -> Opt
         "evtAltCadastral" => EventType::PersonalChange,
         "evtAltContratual" => EventType::ContractChange,
         "evtDeslig" => EventType::Termination,
+        "evtAfastTemp" => EventType::Absence,
         "evtExclusao" => match field(excluded, "tpEvento")?.trim_start_matches("S-") {
             "2200" => EventType::Admission,
             "2205" => EventType::PersonalChange,
             "2206" => EventType::ContractChange,
             "2299" => EventType::Termination,
+            "2230" => EventType::Absence,
             _ => return None,
         },
         _ => return None,
@@ -141,7 +150,9 @@ pub(crate) fn parse(root: Node<'_, '_>, meta: &EventMetadata, hash: &str) -> Opt
         &meta.environment,
     ) {
         (Some(kind), Some(number), Some(environment))
-            if matches!(environment.as_str(), "1" | "2") =>
+            if matches!(environment.as_str(), "1" | "2")
+                || (event == EventType::Absence
+                    && matches!(environment.as_str(), "7" | "8" | "9")) =>
         {
             Some(Authority {
                 kind: kind.clone(),
@@ -205,7 +216,7 @@ pub(crate) fn parse(root: Node<'_, '_>, meta: &EventMetadata, hash: &str) -> Opt
             "matricula",
             30,
         );
-        if event != EventType::PersonalChange && value.is_none() {
+        if !matches!(event, EventType::PersonalChange | EventType::Absence) && value.is_none() {
             issue.get_or_insert_with(|| "invalid_matricula".into());
         }
         value
@@ -252,12 +263,18 @@ pub(crate) fn parse(root: Node<'_, '_>, meta: &EventMetadata, hash: &str) -> Opt
         birth: None,
         termination: None,
         contract: Contract::default(),
+        absence: None,
     };
+    if event == EventType::Absence {
+        absence::parse(node, id, is_exclusion, &mut evidence);
+        return Some(evidence);
+    }
     if is_exclusion {
         return Some(evidence);
     }
     let issue = &mut evidence.header.issue;
     match event {
+        EventType::Absence => unreachable!("absence parsed separately"),
         EventType::Admission => {
             let regime = link.and_then(|node| child(node, "infoRegimeTrab"));
             let employment = regime.and_then(|node| child(node, "infoCeletista"));
@@ -364,7 +381,19 @@ pub fn reconcile(events: &[Evidence]) -> Vec<Decision> {
                     .as_ref()
                     .is_none_or(|cpf| predecessor.cpf.as_ref() == Some(cpf))
             } else {
-                event.cpf == predecessor.cpf && event.guide == predecessor.guide
+                event.cpf == predecessor.cpf
+                    && event.guide == predecessor.guide
+                    && (event.assessment.as_deref() != Some("2230")
+                        || event
+                            .competence
+                            .as_deref()
+                            .and_then(|date| date.split_once(':'))
+                            .map(|(shape, _)| shape)
+                            == predecessor
+                                .competence
+                                .as_deref()
+                                .and_then(|date| date.split_once(':'))
+                                .map(|(shape, _)| shape))
             }
     })
 }
@@ -403,6 +432,7 @@ mod tests {
             birth: None,
             termination: None,
             contract: Contract::default(),
+            absence: None,
         }
     }
 

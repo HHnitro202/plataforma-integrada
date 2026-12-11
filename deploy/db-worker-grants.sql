@@ -21,4 +21,10 @@ GRANT SELECT, UPDATE (status,completed_at) ON jobs.queue TO platform_worker;
 GRANT SELECT ON jobs.legacy_publication_approvals TO platform_worker;
 GRANT EXECUTE ON FUNCTION jobs.lock_legacy_approval(bigint,text) TO platform_worker;
 GRANT EXECUTE ON FUNCTION jobs.begin_legacy_publication(bigint,text) TO platform_worker;
+DO $$
+BEGIN
+    IF to_regclass('esocial.absence_periods') IS NOT NULL THEN
+        GRANT SELECT, INSERT, DELETE ON esocial.absence_periods TO platform_worker;
+    END IF;
+END $$;
 COMMIT;

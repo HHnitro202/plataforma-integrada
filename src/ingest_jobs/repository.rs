@@ -1,7 +1,7 @@
 use crate::auth::{audit_change, Principal};
 use module_esocial::{
     import_model::{ImportSummary, Publication},
-    ingestion::{Progress, SourceDocument},
+    ingestion::{Progress, SourceDocument, SourceMode},
 };
 use sqlx::{types::Json, Connection, FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
@@ -11,6 +11,7 @@ type Result<T> = std::result::Result<T, sqlx::Error>;
 pub(super) const QUOTA_LOCK: i64 = 21121;
 const KIND: &str = "esocial.archive";
 // Older workers can keep processing ordinary imports during a rolling upgrade.
+const ABSENCE_BACKFILL_KIND: &str = "esocial.absence-backfill-v1";
 const CADASTRAL_BACKFILL_KIND: &str = "esocial.cadastral-backfill";
 
 pub async fn reserve(
@@ -141,6 +142,42 @@ pub struct Job {
     pub max_attempts: i32,
     pub retained_source_id: Option<Uuid>,
     pub cadastral_only: bool,
+    pub kind: String,
+}
+
+impl Job {
+    pub(super) fn source_mode(&self) -> SourceMode {
+        match self.kind.as_str() {
+            ABSENCE_BACKFILL_KIND => SourceMode::Absences,
+            _ if self.cadastral_only => SourceMode::Cadastral,
+            _ => SourceMode::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Recovery {
+    Payroll,
+    Registry,
+    Absences,
+}
+
+impl Recovery {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Payroll => KIND,
+            Self::Registry => CADASTRAL_BACKFILL_KIND,
+            Self::Absences => ABSENCE_BACKFILL_KIND,
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::Payroll => "reprocess_import",
+            Self::Registry => "cadastral_backfill",
+            Self::Absences => "absence_backfill",
+        }
+    }
 }
 
 pub async fn candidates(
@@ -150,7 +187,7 @@ pub async fn candidates(
     sqlx::query_as(
         "SELECT q.id, (i.source_bytes IS NULL OR i.source_hash IS NULL)
         FROM jobs.queue q JOIN esocial.archive_imports i ON i.job_id=q.id
-        WHERE q.kind IN ($2,$3) AND q.status='queued' AND EXISTS (SELECT FROM jobs.legacy_publication_approvals a WHERE a.job_id=q.id AND a.source_hash=i.source_hash) AND
+        WHERE q.kind IN ($2,$3,$4) AND q.status='queued' AND EXISTS (SELECT FROM jobs.legacy_publication_approvals a WHERE a.job_id=q.id AND a.source_hash=i.source_hash) AND
         (i.state='running' OR (i.state='queued' AND i.available_at<=now()))
         AND ($1 OR (i.source_bytes IS NOT NULL AND i.source_hash IS NOT NULL))
         ORDER BY q.id LIMIT 32",
@@ -158,6 +195,7 @@ pub async fn candidates(
     .bind(allow_directory)
     .bind(KIND)
     .bind(CADASTRAL_BACKFILL_KIND)
+    .bind(ABSENCE_BACKFILL_KIND)
     .fetch_all(conn)
     .await
 }
@@ -168,7 +206,7 @@ pub async fn claim(conn: &mut PgConnection, job_id: i64) -> Result<Option<Job>> 
         attempts=attempts+1,started_at=now(),finished_at=NULL,error_code=NULL,entries=0,xml_documents=0,nested_archives=0,
         remuneration_events=0,new_event_documents=0,expanded_bytes=0,worker_ms=0,db_ms=0
         WHERE job_id=$1 AND EXISTS (SELECT FROM jobs.legacy_publication_approvals a WHERE a.job_id=$1 AND a.source_hash=archive_imports.source_hash) AND attempts<max_attempts AND (state='running' OR (state='queued' AND available_at<=now()))
-        RETURNING id,job_id,local_id,source_bytes,reserved_bytes,source_hash,attempts,max_attempts,retained_source_id,cadastral_only")
+        RETURNING id,job_id,local_id,source_bytes,reserved_bytes,source_hash,attempts,max_attempts,retained_source_id,cadastral_only, (SELECT kind FROM jobs.queue WHERE id=$1) AS kind")
         .bind(job_id).fetch_optional(&mut *tx).await?;
     if let Some(job) = &job {
         sqlx::query("DELETE FROM esocial.archive_import_documents WHERE import_id=$1")
@@ -274,7 +312,8 @@ pub async fn complete(
         tx.commit().await?;
         return Ok(0);
     }
-    let inserted = if job.cadastral_only {
+    let cadastral_only = !matches!(job.source_mode(), SourceMode::Full);
+    let inserted = if cadastral_only {
         0
     } else {
         super::reconcile_store::lock(&mut tx).await?;
@@ -282,7 +321,7 @@ pub async fn complete(
     };
     let cadastral = super::cadastral_store::publish(&mut tx, job.id).await?;
     persist_progress(&mut tx, job.id, progress).await?;
-    let publication = if job.cadastral_only {
+    let publication = if cadastral_only {
         None
     } else {
         Some(Json(
@@ -424,7 +463,8 @@ pub async fn history(
         'can_retry',state='failed' AND retained_source_id IS NULL AND job_id IS NOT NULL,
         'reprocess_of',reprocess_of,'batch_id',batch_id,'file_name',file_name,
         'publication',publication_summary - ARRAY['employers','event_types','competences'],
-        'retained',false, 'cadastral_only',cadastral_only,'cadastral',cadastral_summary),
+        'retained',false, 'cadastral_only',cadastral_only,'cadastral',cadastral_summary,
+        'absence_backfill',coalesce((SELECT q.kind=$3 FROM jobs.queue q WHERE q.id=i.job_id),false)),
         CASE WHEN state IN ('completed','failed') AND source_hash IS NOT NULL
             THEN coalesce(retained_source_id,id) END
         FROM esocial.archive_imports i WHERE
@@ -432,9 +472,13 @@ pub async fn history(
         OR (i.state='completed' AND EXISTS (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id)
              AND NOT EXISTS (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.id
                  AND (v.company_id IS NULL OR NOT(v.company_id=ANY($2)))))
+        OR (EXISTS (SELECT FROM jobs.queue q WHERE q.id=i.job_id AND q.kind=$3)
+             AND EXISTS (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.reprocess_of)
+             AND NOT EXISTS (SELECT FROM auth.published_import_companies v WHERE v.import_id=i.reprocess_of
+                 AND (v.company_id IS NULL OR NOT(v.company_id=ANY($2)))))
         ORDER BY created_at DESC,id DESC LIMIT 100",
     )
-    .bind(user).bind(scope)
+    .bind(user).bind(scope).bind(ABSENCE_BACKFILL_KIND)
     .fetch_all(pool)
     .await
 }
@@ -487,7 +531,7 @@ pub async fn reprocess(
     id: Uuid,
     parent: Uuid,
     expected: Uuid,
-    cadastral_only: bool,
+    recovery: Recovery,
     who: &Principal,
 ) -> crate::auth::Result<bool> {
     let mut tx = crate::auth::transaction::begin(pool).await?;
@@ -496,6 +540,7 @@ pub async fn reprocess(
     if !scope.authorized() || !job_access(&mut *tx, parent, who.user_id, &scope.ids, false).await? {
         return Err(crate::auth::Error::Denied);
     }
+    let cadastral_only = !matches!(recovery, Recovery::Payroll);
     let inserted = sqlx::query("INSERT INTO esocial.archive_imports
         (id,source,local_id,reserved_bytes,state,source_bytes,source_hash,reprocess_of,retained_source_id,cadastral_only)
         SELECT $1,source,local_id,0,'queued',source_bytes,source_hash,id,$3,$4
@@ -508,11 +553,7 @@ pub async fn reprocess(
         return Ok(false);
     }
     let job: i64 = sqlx::query_scalar("INSERT INTO jobs.queue(kind) VALUES($1) RETURNING id")
-        .bind(if cadastral_only {
-            CADASTRAL_BACKFILL_KIND
-        } else {
-            KIND
-        })
+        .bind(recovery.kind())
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query("UPDATE esocial.archive_imports SET job_id=$2 WHERE id=$1")
@@ -523,11 +564,7 @@ pub async fn reprocess(
     audit_change(
         &mut tx,
         who,
-        if cadastral_only {
-            "cadastral_backfill"
-        } else {
-            "reprocess_import"
-        },
+        recovery.action(),
         "archive_import",
         Some(id.to_string()),
         None,

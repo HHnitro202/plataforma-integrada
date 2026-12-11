@@ -281,7 +281,7 @@ mod tests {
             snapshot,
             approved.len() as u64,
             directory.path(),
-            false,
+            module_esocial::ingestion::SourceMode::Full,
             |_, _| Ok(()),
         )
         .unwrap();

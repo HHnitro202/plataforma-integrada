@@ -1,4 +1,6 @@
 //! Transactional publication from a receipt-reconciled stream into the shared registry.
+mod absences;
+
 use anyhow::{ensure, Result};
 use chrono::NaiveDate;
 use module_esocial::{
@@ -67,14 +69,16 @@ pub(super) async fn publish(conn: &mut PgConnection, import: Uuid) -> Result<Cad
 
     let events: Vec<(Json<Evidence>, Option<i64>)> = sqlx::query_as(
         "WITH scoped AS (
-           SELECT DISTINCT e.employer_kind,e.employer_number,e.environment
+           SELECT DISTINCT e.employer_kind,e.employer_number,e.environment,
+             (e.evidence->>'event'='absence') AS absence
            FROM esocial.cadastral_events e JOIN esocial.archive_import_documents d USING(xml_hash)
            WHERE d.import_id=$1 AND d.cadastral IS NOT NULL AND e.employer_kind IS NOT NULL
          )
          SELECT e.evidence,c.company_id FROM esocial.cadastral_events e
          LEFT JOIN core.company_identifiers c ON c.kind=e.employer_kind AND c.number=e.employer_number
          WHERE EXISTS (SELECT FROM scoped s WHERE
-             (s.employer_kind,s.employer_number,s.environment)=(e.employer_kind,e.employer_number,e.environment))
+             (s.employer_kind,s.employer_number,s.environment)=(e.employer_kind,e.employer_number,e.environment)
+             AND (NOT s.absence OR e.evidence->>'event'='absence'))
          OR (e.employer_kind IS NULL AND EXISTS (SELECT FROM esocial.archive_import_documents d
              WHERE d.import_id=$1 AND d.xml_hash=e.xml_hash AND d.cadastral IS NOT NULL))
          LIMIT $2",
@@ -93,6 +97,7 @@ pub(super) async fn publish(conn: &mut PgConnection, import: Uuid) -> Result<Cad
         .collect::<Vec<_>>();
     let initial_cpfs: Vec<_> = evidence
         .iter()
+        .filter(|event| event.event != EventType::Absence)
         .filter(|event| {
             event
                 .header
@@ -110,7 +115,10 @@ pub(super) async fn publish(conn: &mut PgConnection, import: Uuid) -> Result<Cad
     ).bind(&scope_hashes).bind(&initial_cpfs).execute(&mut *conn).await?;
     let mut issues = Issues::new();
     let mut relationships = BTreeMap::<(i64, &str), Vec<&Evidence>>::new();
-    for (event, company) in evidence.iter().zip(companies) {
+    for (event, company) in evidence.iter().zip(companies.iter().copied()) {
+        if event.event == EventType::Absence {
+            continue;
+        }
         let Some(authority) = event.header.authority.as_ref() else {
             continue;
         };
@@ -137,7 +145,7 @@ pub(super) async fn publish(conn: &mut PgConnection, import: Uuid) -> Result<Cad
         "SELECT e.xml_hash,e.evidence,c.company_id,d.state,d.reason FROM esocial.cadastral_events e
          JOIN esocial.cadastral_decisions d USING(xml_hash)
          JOIN core.company_identifiers c ON c.kind=e.employer_kind AND c.number=e.employer_number
-         WHERE e.environment='1' AND e.cpf=ANY($1)
+         WHERE e.environment='1' AND e.cpf=ANY($1) AND e.evidence->>'event'<>'absence'
          AND (d.state='effective' OR (d.state='pending' AND d.reason='missing_target_receipt'))
          ORDER BY e.xml_hash LIMIT $2",
     )
@@ -164,10 +172,12 @@ pub(super) async fn publish(conn: &mut PgConnection, import: Uuid) -> Result<Cad
     for ((company, matricula), events) in relationships {
         project_relationship(conn, company, matricula, &events, &by_hash, &mut issues).await?;
     }
+    absences::project(conn, &evidence, &companies, &by_hash, &mut issues).await?;
     save_issues(conn, &issues).await?;
     let (effective,pending): (i64,i64)=sqlx::query_as(
         "WITH own AS (SELECT DISTINCT xml_hash FROM esocial.archive_import_documents WHERE import_id=$1 AND cadastral IS NOT NULL)
-         SELECT count(*) FILTER (WHERE d.state='effective'),
+         SELECT count(*) FILTER (WHERE d.state='effective'
+                    AND NOT EXISTS (SELECT FROM esocial.cadastral_issues i WHERE i.xml_hash=d.xml_hash AND left(i.code,8)='absence_')),
                 count(*) FILTER (WHERE d.state IN ('pending','conflict')
                     OR EXISTS (SELECT FROM esocial.cadastral_issues i WHERE i.xml_hash=d.xml_hash))
          FROM own JOIN esocial.cadastral_decisions d USING(xml_hash)",

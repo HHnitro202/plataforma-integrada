@@ -59,6 +59,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool, config: Option<Con
         .route("/api/esocial/import-jobs/{id}/retry", post(retry))
         .route("/api/esocial/import-jobs/{id}/reprocess", post(reprocess))
         .route(
+            "/api/esocial/import-jobs/{id}/absence-backfill",
+            post(absence_backfill),
+        )
+        .route(
             "/api/esocial/import-jobs/{id}/cadastral-backfill",
             post(cadastral_backfill),
         )
@@ -551,7 +555,7 @@ async fn reprocess(
     Extension(who): Extension<Principal>,
     Path(parent): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    recover(&state, &who, &parent, false).await
+    recover(&state, &who, &parent, db::Recovery::Payroll).await
 }
 
 async fn cadastral_backfill(
@@ -559,14 +563,22 @@ async fn cadastral_backfill(
     Extension(who): Extension<Principal>,
     Path(parent): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    recover(&state, &who, &parent, true).await
+    recover(&state, &who, &parent, db::Recovery::Registry).await
+}
+
+async fn absence_backfill(
+    State(state): State<Arc<StateData>>,
+    Extension(who): Extension<Principal>,
+    Path(parent): Path<String>,
+) -> Result<impl IntoResponse, Problem> {
+    recover(&state, &who, &parent, db::Recovery::Absences).await
 }
 
 async fn recover(
     state: &StateData,
     who: &Principal,
     parent: &str,
-    cadastral_only: bool,
+    recovery: db::Recovery,
 ) -> Result<impl IntoResponse, Problem> {
     let config = state.config.as_ref().ok_or_else(Problem::unavailable)?;
     let parent = Uuid::parse_str(parent).map_err(|_| Problem::invalid())?;
@@ -586,7 +598,7 @@ async fn recover(
         return Err(unavailable());
     }
     let id = Uuid::new_v4();
-    if !db::reprocess(&state.pool, id, parent, object, cadastral_only, who).await? {
+    if !db::reprocess(&state.pool, id, parent, object, recovery, who).await? {
         return Err(Problem(StatusCode::CONFLICT, "cannot_reprocess"));
     }
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"id":id}))))

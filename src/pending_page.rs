@@ -121,6 +121,12 @@ pub(crate) fn PendingPage() -> AnyView {
 
 fn label(issue: &str) -> &'static str {
     match issue {
+        "absence_end_without_start" => "Término de afastamento sem início confirmado",
+        "absence_ambiguous_boundaries" => "Datas de afastamento conflitantes",
+        "absence_unresolved_link" | "absence_missing_relationship_identity" => {
+            "Vínculo do afastamento a identificar"
+        }
+        "absence_invalid_evidence" => "Evidência de afastamento incompleta ou inválida",
         "matricula_missing" => "Remuneração sem matrícula",
         "person_unresolved" => "Pessoa a cadastrar",
         "company_unresolved" => "Empresa a vincular",

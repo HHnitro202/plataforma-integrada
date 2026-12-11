@@ -664,13 +664,16 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
     let state = outcome(&job);
     let recover_id = job.id.clone();
     let cadastral_id = job.id.clone();
+    let absence_id = job.id.clone();
     let session = expect_context::<Signal<crate::app_shell::ShellSession>>();
     let maintenance = move || session.with(|shell| shell.allows(crate::app_shell::Screen::Import));
     let retry_id = job.id.clone();
     let details_id = job.id.clone();
     let completed = job.state == "completed";
     let finished = completed || job.state == "failed";
-    let source = if job.cadastral_only {
+    let source = if job.absence_backfill {
+        "Recuperação de afastamentos"
+    } else if job.cadastral_only {
         "Recuperação cadastral"
     } else if job.reprocess_of.is_some() {
         "Reprocessamento"
@@ -751,6 +754,11 @@ fn JobRow(job: ImportSummary, message: RwSignal<Option<String>>) -> AnyView {
                     <button type="button" class="registry-secondary" on:click=move |_| {
                         browser_only! { run_action(&cadastral_id,"cadastral-backfill",message); }
                     }>"Recuperar cadastro do eSocial"</button>
+                })}
+                {(maintenance() && job.retained && !job.cadastral_only).then(||view!{
+                    <button type="button" class="registry-secondary" on:click=move |_| {
+                        browser_only! { run_action(&absence_id,"absence-backfill",message); }
+                    }>"Recuperar afastamentos"</button>
                 })}
                 {(maintenance() && job.can_retry && !job.retained && job.source_bytes.is_none()).then(||view!{
                     <button type="button" class="registry-secondary" on:click=move |_| {

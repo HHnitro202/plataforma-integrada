@@ -29,6 +29,8 @@ pub struct ImportSummary {
     #[serde(default)]
     pub cadastral_only: bool,
     #[serde(default)]
+    pub absence_backfill: bool,
+    #[serde(default)]
     pub cadastral: Option<CadastralSummary>,
 }
 

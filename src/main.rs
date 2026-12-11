@@ -105,6 +105,7 @@ async fn start() -> anyhow::Result<()> {
         .merge(ingest_jobs::routes(pool.clone(), ingestion.clone()))
         .merge(platform_web::pending_http::routes(db::pool()?.clone()))
         .merge(platform_web::rubric_http::routes(db::pool()?.clone()))
+        .merge(platform_web::absence_http::routes(pool.clone()))
         .merge(platform_web::consultation_http::routes(db::pool()?.clone()))
         .merge(esocial_http::routes(esocial_http::ImportConfig::from_env()?))
         .merge(platform_web::registry_http::routes(
