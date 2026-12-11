@@ -85,3 +85,7 @@ A primeira compilação apontou a restrição de vida útil exigida pelo SQLx pa
 | Limitações e manutenção | Sem falhas de disco ou memória. O build WASM manteve o aviso preexistente do helper de períodos da Consulta. Compilar revisões históricas em destinos separados e recompor o par com Cargo Leptos quando testes alterarem o binário de desenvolvimento. |
 
 O banco ativo e os serviços instalados ficaram fora da execução. A entrega, em commits locais, aguarda aceite humano.
+
+## Aceite após implantação
+
+O proprietário aprovou a entrega `13f0659` após validar o endpoint autenticado com evidências reais. Foram confirmados os três períodos distintos, uma janela de 365 dias com interseção em 13 competências e férias com 27 dias em maio e três em junho. As 13 competências tinham remuneração mensal publicada. A elegibilidade preliminar preservou a revisão de meses com férias, e a Consulta de horas extras manteve seu comportamento. Este registro contém apenas conclusões e contagens.
