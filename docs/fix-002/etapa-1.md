@@ -104,3 +104,9 @@ Para repetir o ensaio E1, criar `absence_e1_test` em uma instância PostgreSQL d
 | Manutenção | Usar o par gerado por `cargo leptos build` para verificações de navegador depois de comandos Cargo que possam substituir o binário de desenvolvimento. Conservar o layout de worktrees e evidências permanentes fora de destinos de compilação. |
 
 A revisão e as evidências ficam em commits locais. O aceite funcional pelo proprietário permanece pendente.
+
+## Aceite após implantação
+
+O proprietário aprovou a entrega `824cf96` após aplicar a migração 0019 e validar com dados reais. Duas recuperações terminaram na primeira tentativa e foram projetados 11 períodos. Um afastamento de férias de 05/05/2025 a 03/06/2025 foi reconciliado entre dois ZIPs. A identidade do vínculo e os hashes foram conferidos pelo proprietário contra os XMLs originais.
+
+A comparação das seis abas do XLSX anterior e posterior à implantação confirmou 738 fórmulas idênticas e igualdade dos valores e resultados armazenados. As diferenças se limitaram aos metadados de geração e versão. O registro de aceite usa contagens e conclusões sanitizadas.
