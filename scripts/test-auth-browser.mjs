@@ -177,6 +177,46 @@ async function captureStageOne(page, name, path) {
 }
 
 try {
+  if (process.env.FIX002_E31) {
+    const { payrollReview } = await import('./test-fix002-e31.mjs');
+    const web = Number(process.env.IDENTITY_TEST_SIGNAL_PID);
+    const binary = process.env.IDENTITY_TEST_WEB_BINARY;
+    assert.ok(Number.isInteger(web) && web > 1 && binary);
+    assert.match(socketDir, /^\/tmp\//);
+    let restarted;
+    const live = () => {
+      try { execFileSync('curl', ['-kfsS', '--max-time', '1', origin + '/health/live'], {stdio:'ignore'}); return true; }
+      catch { return false; }
+    };
+    const waitLive = async (active) => {
+      for (let attempt=0; attempt<100; attempt++) {
+        if (live()===active) return;
+        await new Promise(resolve=>setTimeout(resolve,80));
+      }
+      throw new Error('O servidor descartável não atingiu o estado esperado.');
+    };
+    try {
+      await payrollReview({
+        first, second, db, enrollment:bootstrap, login, redeem, secretFrom, directory:process.env.FIX002_E31,
+        async restart() {
+          process.kill(web,'SIGTERM');
+          await waitLive(false);
+          restarted=spawn(binary,[],{stdio:'ignore'});
+          await waitLive(true);
+        }
+      });
+    } finally {
+      if (restarted && restarted.exitCode===null && restarted.signalCode===null) {
+        const exited=new Promise(resolve=>restarted.once('exit',resolve));
+        restarted.kill('SIGTERM');
+        await exited;
+      }
+    }
+    await first.close();
+    await second.close();
+    socket.close();
+    process.exit(0);
+  }
   if (process.env.FIX002_CONSULTATION) {
     assert.match(socketDir, /^\/tmp\//);
     const { consultation } = await import('./test-fix002-consultation.mjs');

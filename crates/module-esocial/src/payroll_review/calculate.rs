@@ -185,6 +185,8 @@ pub fn review(
 struct Totals {
     value: Decimal,
     hours: Decimal,
+    known_value: bool,
+    known_hours: bool,
     included: usize,
     eligible: u32,
     occurrences: u32,
@@ -201,6 +203,8 @@ impl Totals {
         self.occurrences += u32::from(amount.movement);
         self.value = add(self.value, amount.figures.value)?;
         self.hours = add(self.hours, amount.figures.hours)?;
+        self.known_value |= amount.known_value;
+        self.known_hours |= amount.known_hours;
         self.missing_evidence |= !month.candidata || !amount.present;
         self.missing_hours |= amount.figures.incomplete_hours;
         self.uncertain_occurrences |= amount.figures.incomplete_hours && !amount.movement;
@@ -227,9 +231,15 @@ impl Totals {
         } else {
             None
         };
-        let hours_message = self
-            .missing_hours
-            .then_some("Há rubricas de horas com quantidade ausente.");
+        let value_message = (message.is_none() && !self.known_value)
+            .then_some("Sem parcelas de valor aplicáveis nas competências incluídas.");
+        let hours_message = if self.missing_hours {
+            Some("Há rubricas de horas com quantidade ausente.")
+        } else if message.is_none() && !self.known_hours {
+            Some("Sem parcelas de horas aplicáveis nas competências incluídas.")
+        } else {
+            None
+        };
         let divide = |value: Decimal, available: bool| -> Result<Option<Decimal>> {
             available
                 .then(|| {
@@ -246,10 +256,11 @@ impl Totals {
             divisor,
             numerador_valor: self.value,
             numerador_horas: self.hours,
-            media_valor: divide(self.value, message.is_none())?,
+            media_valor: divide(self.value, message.is_none() && self.known_value)?,
             media_horas: divide(self.hours, message.is_none() && hours_message.is_none())?,
             aviso: message.map(str::to_owned),
             aviso_horas: hours_message.map(str::to_owned),
+            aviso_valor: value_message.map(str::to_owned),
         })
     }
 }

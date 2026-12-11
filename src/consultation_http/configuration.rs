@@ -42,6 +42,8 @@ pub(crate) struct Configuration {
 
 impl Configuration {
     pub(crate) fn months(&self) -> Vec<AppliedMonth> {
+        let uses_assignment =
+            self.selection.catalog_id.is_none() || self.selection.profile_id.is_none();
         self.assignments
             .iter()
             .map(|row| AppliedMonth {
@@ -52,8 +54,12 @@ impl Configuration {
                 perfil: row.profile.clone(),
                 catalogo_explicito: self.selection.catalog_id.is_some(),
                 perfil_explicito: self.selection.profile_id.is_some(),
-                atribuicao_inicio: row.assignment_first.clone(),
-                atribuicao_fim: row.assignment_last.clone(),
+                atribuicao_inicio: uses_assignment
+                    .then(|| row.assignment_first.clone())
+                    .flatten(),
+                atribuicao_fim: uses_assignment
+                    .then(|| row.assignment_last.clone())
+                    .flatten(),
             })
             .collect()
     }

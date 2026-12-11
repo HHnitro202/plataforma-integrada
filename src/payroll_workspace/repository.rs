@@ -258,6 +258,14 @@ fn documented(
             fim_sugerido: false,
         }),
         explicacao: vacation.explicacao.into(),
+        afastamentos_na_janela: evidence.iter().flat_map(|month| &month.afastamentos).any(
+            |absence| {
+                absence.inicio <= scope.calculation.dates().fim
+                    && absence
+                        .termino
+                        .is_none_or(|last| last >= scope.calculation.dates().inicio)
+            },
+        ),
         afastamentos: evidence
             .iter()
             .flat_map(|month| &month.afastamentos)

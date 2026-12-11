@@ -47,7 +47,6 @@ enum Area {
 impl Screen {
     const ESOCIAL: &[Self] = &[
         Self::Consultation,
-        Self::PayrollAverages,
         Self::History,
         Self::Pending,
         Self::Rubrics,
@@ -193,7 +192,13 @@ impl Screen {
 
     pub(crate) fn from_path(path: &str) -> Option<Self> {
         Self::navigation()
-            .chain([Self::Home, Self::Password, Self::Sessions, Self::Help])
+            .chain([
+                Self::PayrollAverages,
+                Self::Home,
+                Self::Password,
+                Self::Sessions,
+                Self::Help,
+            ])
             .find(|screen| screen.path() == path)
     }
 
@@ -377,10 +382,9 @@ fn Brand() -> impl IntoView {
 #[component]
 fn Breadcrumbs(screen: Option<Screen>) -> impl IntoView {
     let (parents, title): (&[&str], &str) = match screen {
-        Some(Screen::Consultation) => (
-            &["Departamento Pessoal", "eSocial"][..],
-            "Consulta de horas extras",
-        ),
+        Some(Screen::Consultation | Screen::PayrollAverages) => {
+            (&["Departamento Pessoal", "eSocial"][..], "Consulta")
+        }
         Some(Screen::Administration) => (&["Plataforma"][..], "Administração"),
         Some(screen) => (
             match screen.area() {
@@ -491,6 +495,10 @@ fn AccountMenu(session: ShellSession, screen: Option<Screen>) -> impl IntoView {
 
 #[component]
 fn ModuleNavigation(session: ShellSession, screen: Option<Screen>) -> impl IntoView {
+    let screen = screen.map(|screen| match screen {
+        Screen::PayrollAverages => Screen::Consultation,
+        other => other,
+    });
     let links = match screen.map(Screen::area) {
         Some(Area::Administration) => view! {
             {session.allows(Screen::Administration).then(|| view! {

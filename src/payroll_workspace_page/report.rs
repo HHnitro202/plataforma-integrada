@@ -1,4 +1,5 @@
 use super::state::PageState;
+use crate::consultation_page::configuration::AppliedConfiguration;
 use leptos::prelude::*;
 use module_esocial::{model::Decimal, payroll_review::*};
 
@@ -9,7 +10,8 @@ pub(super) fn ReviewResults(state: PageState) -> impl IntoView {
             let writable = review.pode_salvar;
             view! {
                 <section class="payroll-result" aria-labelledby="averages-result">
-                    <h2 id="averages-result">"Conferência por vínculo"</h2>
+                    <h2 id="averages-result">"Resultados por vínculo"</h2>
+                    <AppliedConfiguration months=review.configuracao_aplicada/>
                     <Show when=move || state.stale()>
                         <p class="notice" role="status">"Os filtros mudaram. Consulte novamente para atualizar estes resultados."</p>
                     </Show>
@@ -62,6 +64,27 @@ fn ReviewDetail(state: PageState, row: LinkReview, writable: bool) -> impl IntoV
         |matricula| format!("{} · {matricula}", row.vinculo.nome),
     );
     let used = StoredValue::new(row.usado.clone());
+    let stored = StoredValue::new(row.revisao.clone());
+    let signatures = StoredValue::new(row.confirmacao.clone());
+    let material_changes = move || {
+        state.edits.with(|edits| edits.get(&id).and_then(|edit| {
+        if edit.stored.versao == 0 { return None; }
+        let Some(base) = edit.stored.base.as_ref() else { return Some("Configuração não registrada na revisão anterior."); };
+        signatures.with_value(|current| match (base.assinaturas.regras == current.regras, base.assinaturas.evidencias == current.evidencias) {
+            (false, false) => Some("As regras financeiras e as evidências publicadas mudaram desde a revisão salva."),
+            (false, true) => Some("As regras financeiras mudaram desde a revisão salva."),
+            (true, false) => Some("As evidências publicadas mudaram desde a revisão salva."),
+            (true, true) => None,
+        })
+    }))
+    };
+    let conflict = move || {
+        state.edits.with(|edits| {
+            edits
+                .get(&id)
+                .is_some_and(|edit| stored.with_value(|latest| edit.stored.versao < latest.versao))
+        })
+    };
     let recalculation_needed = move || {
         state.edits.with(|edits| {
             edits.get(&id).is_some_and(|edit| {
@@ -82,16 +105,43 @@ fn ReviewDetail(state: PageState, row: LinkReview, writable: bool) -> impl IntoV
             && !state.busy.get()
             && !state.saving.get()
             && !recalculation_needed()
+            && !conflict()
             && state.edits.with(|edits| {
-                edits
-                    .get(&id)
-                    .is_some_and(|edit| edit.changed() && !edit.reason.trim().is_empty())
+                edits.get(&id).is_some_and(|edit| {
+                    (edit.changed() || material_changes().is_some())
+                        && !edit.reason.trim().is_empty()
+                })
             })
     };
+    let selected_metrics = calc
+        .competencias
+        .iter()
+        .filter(|month| month.decisao == Some(Decision::Incluir));
+    let monetary = numerator_label(
+        selected_metrics.clone().map(|month| month.estado_valor),
+        calc.numerador_valor,
+    );
+    let hours = numerator_label(
+        selected_metrics.map(|month| month.estado_horas),
+        calc.numerador_horas,
+    );
     view! {
         <section class="payroll-result averages-detail" aria-label="Detalhe do vínculo">
             <h3>{title}</h3>
             <PeriodsOverview state periods=row.periodos/>
+            <details class="consultation-rules">
+                <summary>"Critérios da memória por vínculo"</summary>
+                <p>"São consideradas as parcelas mensais publicadas para este vínculo quando a apuração coincide com o período da parcela. O histórico pode reunir vínculos ou considerar parcelas em outros períodos de apuração. Uma rubrica em revisão fica fora do subtotal conhecido da conferência."</p>
+            </details>
+            {move || material_changes().map(|note| view!{<p class="notice" role="status">{note} " Confira novamente antes de salvar."</p>})}
+            {row.revisao.base.as_ref().map(|base| view! {
+                <AppliedConfiguration months=base.aplicada.clone() title="Configuração da revisão salva"/>
+            })}
+            <Show when=conflict>
+                <p class="notice" role="status">"Há uma versão mais recente. Seu rascunho continua disponível."</p>
+                <button type="button" class="registry-secondary"
+                    on:click=move |_|state.rebase(id, stored.get_value())>"Usar versão mais recente e manter rascunho"</button>
+            </Show>
             <div class="payroll-actions">
                 <button type="button" class="registry-secondary" disabled=move || state.stale() || state.busy.get() || state.saving.get()
                     on:click=move |_| state.edits.update(|edits| if let Some(edit) = edits.get_mut(&id) {
@@ -105,8 +155,8 @@ fn ReviewDetail(state: PageState, row: LinkReview, writable: bool) -> impl IntoV
                 <legend>"Divisor e resultado"</legend>
                 <MethodInput state id/>
                 <dl class="payroll-totals">
-                    <div><dt>"Numerador em R$"</dt><dd>{amount(Some(calc.numerador_valor))}</dd></div>
-                    <div><dt>"Numerador em horas"</dt><dd>{amount(Some(calc.numerador_horas))}</dd></div>
+                    <div><dt>"Numerador em R$"</dt><dd>{monetary}</dd></div>
+                    <div><dt>"Numerador em horas"</dt><dd>{hours}</dd></div>
                     <div><dt>"Divisor aplicado"</dt><dd>{number(calc.divisor)}</dd></div>
                     <div><dt>"Competências incluídas"</dt><dd>{calc.incluidas}</dd></div>
                 </dl>
@@ -115,6 +165,7 @@ fn ReviewDetail(state: PageState, row: LinkReview, writable: bool) -> impl IntoV
                     <p><strong>"Média em horas "</strong>{amount(calc.media_horas)}</p>
                 </div>
                 {calc.aviso.map(|message| view! { <p class="notice">{message}</p> })}
+                {calc.aviso_valor.map(|message| view! { <p class="notice">{message}</p> })}
                 {calc.aviso_horas.map(|message| view! { <p class="notice">{message}</p> })}
                 <Show when=recalculation_needed>
                     <p role="status">"O resultado exibido corresponde à última conferência. Recalcule para atualizar."</p>
@@ -181,7 +232,8 @@ fn MonthRow(state: PageState, id: i64, month: Month) -> impl IntoView {
             }
         })
     };
-    let pending = month.rubricas_pendentes;
+    let rubrics = month.rubricas;
+    let pending = month.rubricas_pendentes.len();
     let days = match (
         month.dias_outros_afastamentos,
         month.dias_afastamento_indeterminado,
@@ -199,14 +251,10 @@ fn MonthRow(state: PageState, id: i64, month: Month) -> impl IntoView {
                 <details><summary>"Evidência"</summary><p>{month.explicacao}</p>{days.map(|text| view! { <p>{text}</p> })}</details>
             </td>
             <td>{month.dias_ferias}</td>
-            <td>{amount(month.valor)}
-                {(!pending.is_empty()).then(|| view! {
-                    <details class="averages-rubrics"><summary>{format!("{} rubricas pendentes",pending.len())}</summary>
-                        <ul>{pending.into_iter().map(|item| view! { <li>{item}</li> }).collect_view()}</ul>
-                    </details>
-                })}
+            <td><Metric value=month.valor state=month.estado_valor/>
+                <RubricMemory rubrics pending/>
             </td>
-            <td>{amount(month.horas)}</td><td>{month.ocorrencia}</td>
+            <td><Metric value=month.horas state=month.estado_horas/></td><td>{month.ocorrencia}</td>
             <td><select aria-label=field_label disabled=move || state.stale() || state.busy.get() || state.saving.get()
                 prop:value=current on:change=move |event| {
                     let selected = event_target_value(&event);
@@ -224,6 +272,69 @@ fn MonthRow(state: PageState, id: i64, month: Month) -> impl IntoView {
             </select></td>
         </tr>
     }.into_any()
+}
+
+#[component]
+fn Metric(value: Option<Decimal>, state: FinancialState) -> impl IntoView {
+    let note = match state {
+        FinancialState::Conhecido => None,
+        FinancialState::ZeroConfirmado => Some("Zero confirmado"),
+        FinancialState::Parcial => Some("Subtotal parcial"),
+        FinancialState::Indisponivel => Some("Indisponível"),
+        FinancialState::SemParcelasAplicaveis => Some("Sem parcelas aplicáveis"),
+        FinancialState::SemRemuneracaoPublicada => Some("Sem remuneração publicada"),
+        FinancialState::SemEvidencia => Some("Sem evidência"),
+    };
+    view! {
+        {value.map(|value| amount(Some(value)))}
+        {note.map(|note| view! { <small class="averages-money-note">{note}</small> })}
+    }
+}
+
+#[component]
+fn RubricMemory(rubrics: Vec<RubricLine>, pending: usize) -> impl IntoView {
+    (!rubrics.is_empty()).then(|| view! {
+        <details class="averages-rubrics">
+            <summary>{if pending == 0 { "Composição por rubrica".to_owned() } else { format!("Composição · {pending} em revisão") }}</summary>
+            <ul>{rubrics.into_iter().map(|line| {
+                let key = |key: &module_esocial::consultation::RubricKey|
+                    format!("{} / {}", key.code, key.table.as_deref().unwrap_or("Todas as tabelas"));
+                let validity = line.vigencia.as_ref().map(|rule| format!("{} a {}", rule.first, rule.last.as_deref().unwrap_or("sem término")));
+                view! { <li>
+                    <strong>{key(&line.rubrica)} " · " {line.descricao}</strong>
+                    <small>{format!("Publicado: R$ {} · {} h de quantidade", amount(Some(line.valor_publicado)), amount(line.quantidade_publicada))}</small>
+                    <small>{format!("Na base conhecida: R$ {} · {} h", amount(line.valor_conhecido), amount(line.horas_conhecidas))}</small>
+                    {validity.map(|validity| view! { <small>
+                       {if line.excecao_empresarial { "Exceção da empresa" } else { "Definição do catálogo" }}
+                       " · " {key(&line.regra)} " · " {validity}
+                    </small> })}
+                    {line.pendencia.map(|reason| view! { <small>{reason.label()}</small> })}
+                    {line.quantidade_incompleta.then(|| view! { <small>"Quantidade incompleta"</small> })}
+                </li>}
+            }).collect_view()}</ul>
+        </details>
+    })
+}
+
+fn numerator_label(states: impl Iterator<Item = FinancialState>, value: Decimal) -> String {
+    let (mut known, mut incomplete) = (false, false);
+    for state in states {
+        use FinancialState::*;
+        known |= matches!(state, Conhecido | ZeroConfirmado | Parcial);
+        incomplete |= matches!(
+            state,
+            Parcial | Indisponivel | SemRemuneracaoPublicada | SemEvidencia
+        );
+    }
+    if !known {
+        return "—".into();
+    }
+    let value = amount(Some(value));
+    if incomplete {
+        format!("{value} (parcial)")
+    } else {
+        value
+    }
 }
 
 #[component]
@@ -280,6 +391,7 @@ fn PeriodsOverview(state: PageState, periods: Periods) -> impl IntoView {
         gozo,
         explicacao,
         afastamentos,
+        afastamentos_na_janela,
     } = periods;
     view! {
         <dl class="payroll-totals averages-periods">
@@ -289,8 +401,9 @@ fn PeriodsOverview(state: PageState, periods: Periods) -> impl IntoView {
                 .map(|window| format!("{} a {}", date(&window.inicio_calculo), date(&window.fim_calculo))))}</dd></div>
         </dl>
         <p class="payroll-help">{explicacao}</p>
+        {(!afastamentos_na_janela).then(|| view! { <p class="payroll-help">"Nenhum afastamento confirmado intersecta a janela de cálculo."</p> })}
         {(!afastamentos.is_empty()).then(|| view! {
-            <details><summary>"Afastamentos documentados"</summary>
+            <details><summary>"Afastamentos documentados na janela ou na referência"</summary>
                 <ul>{afastamentos.into_iter().map(|period| {
                     let first = date(&period.inicio);
                     let last = period.fim.as_deref().map(date).unwrap_or_else(|| "fim em revisão".into());

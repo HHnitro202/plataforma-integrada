@@ -3,16 +3,17 @@ mod state;
 
 use crate::working_company::WorkingCompany;
 use leptos::prelude::*;
-use module_esocial::payroll_review::{Purpose, MAX_LINKS};
+use module_esocial::{
+    consultation::RuleSelection,
+    payroll_review::{Purpose, MAX_LINKS},
+};
 use state::PageState;
 
 #[component]
-pub(crate) fn PayrollWorkspace() -> impl IntoView {
-    let state = PageState::new(expect_context::<WorkingCompany>());
+pub(crate) fn PayrollWorkspace(selection: Signal<RuleSelection>) -> impl IntoView {
+    let state = PageState::new(expect_context::<WorkingCompany>(), selection);
     view! {
-        <section class="content averages-page">
-            <h1>"Médias da folha"</h1>
-            <p class="lead">"Confira a base mensal de cada vínculo e selecione as competências que entram na média."</p>
+        <section aria-label="Conferência por vínculo">
             <Show when=move || state.context.active().is_some()
                 fallback=move || view! { <p role="status">"Selecione uma empresa de trabalho para consultar vínculos."</p> }>
                 <WindowFields state/>
@@ -45,7 +46,7 @@ fn WindowFields(state: PageState) -> impl IntoView {
                     </select>
                 </label>
                 <label class="payroll-field">"Data de referência"
-                    <input type="date" prop:value=move || state.reference.get() on:input=move |event| state.reference.set(event_target_value(&event))/>
+                    <input type="date" aria-describedby="ferias-referencia" prop:value=move || state.reference.get() on:input=move |event| state.reference.set(event_target_value(&event))/>
                 </label>
                 <label class="payroll-field">"Início do cálculo"
                     <input type="date" prop:value=move || state.first.get() on:input=move |event| state.first.set(event_target_value(&event))/>
@@ -54,6 +55,7 @@ fn WindowFields(state: PageState) -> impl IntoView {
                     <input type="date" prop:value=move || state.last.get() on:input=move |event| state.last.set(event_target_value(&event))/>
                 </label>
             </div>
+            <p id="ferias-referencia" class="payroll-help">"A referência procura o gozo de férias que inclui essa data. A janela de cálculo é definida separadamente."</p>
         </fieldset>
     }.into_any()
 }

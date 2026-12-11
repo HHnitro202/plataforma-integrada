@@ -416,6 +416,82 @@ async fn race(owner: &PgPool, app: &Router, draft: Draft) {
     );
 }
 
+async fn table_rules_and_batch_boundary(owner: &PgPool, app: &Router) {
+    sqlx::raw_sql(r#"
+        INSERT INTO core.rubric_definitions(catalog_id,code,"table",description,nature,"first","last",provenance)
+        VALUES (1,'HX','OUTRA','Mesmo código em outra tabela','1003','2025-06','2025-06','Fixture E3.1'),
+               (1,'HX','','Regra genérica','1003','2025-06','2025-06','Fixture E3.1');
+        INSERT INTO esocial.calculation_profile_rules(profile_id,definition_id,include_value,count_hours)
+        SELECT 1,id,"table"='', "table"='OUTRA'
+        FROM core.rubric_definitions WHERE code='HX' AND "table" IN ('','OUTRA');
+        INSERT INTO esocial.remuneration_items(xml_hash,ordinal,period_kind,period,matricula,code,rubric_table,amount,quantity,natures)
+        VALUES (repeat('e',64),2,'monthly','2025-06','E3-B','HX','OUTRA',711.25,3.5,'["1003"]'),
+               (repeat('e',64),3,'monthly','2025-06','E3-B','HX','TERCEIRA',20.25,4,'["1003"]');
+        INSERT INTO core.people(cpf,name)
+        SELECT lpad(n::text,11,'0'),'Pessoa de lote fictícia' FROM generate_series(38,70) n;
+        INSERT INTO esocial.employment_relationships(company_id,person_id,matricula)
+        SELECT 1,id,'LOTE-'||id FROM core.people WHERE id>=38;
+    "#).execute(owner).await.unwrap();
+
+    let report = preview(app, window(), &[(2, None)]).await;
+    let rows = &report["vinculos"][0]["calculo"]["competencias"][2]["rubricas"];
+    assert_eq!(rows[0]["rubrica"]["table"], "FOLHA");
+    assert_eq!(rows[0]["valor_conhecido"], "-20");
+    assert_eq!(rows[1]["rubrica"]["table"], "OUTRA");
+    assert_eq!(rows[1]["valor_conhecido"], Value::Null);
+    assert_eq!(rows[1]["horas_conhecidas"], "3.5");
+    assert_eq!(rows[2]["rubrica"]["table"], "TERCEIRA");
+    assert_eq!(rows[2]["regra"]["table"], Value::Null);
+    assert_eq!(rows[2]["valor_conhecido"], "20.25");
+    assert_eq!(rows[2]["horas_conhecidas"], Value::Null);
+
+    sqlx::query("INSERT INTO esocial.overtime_reporting_rules
+        (company_id,code,rubric_table,effective_from,effective_until,description,include_value,count_hours)
+        VALUES(1,'HX','','2025-06','2025-06','Exceção fictícia',false,true)")
+        .execute(owner).await.unwrap();
+    let report = preview(app, window(), &[(2, None)]).await;
+    let months = &report["vinculos"][0]["calculo"]["competencias"];
+    let june = &months[2];
+    assert_eq!(june["horas"], "8.5");
+    assert_eq!(june["estado_valor"], "sem_parcelas_aplicaveis");
+    assert_eq!(june["rubricas"][1]["excecao_empresarial"], true);
+    let selected = choose(&["2025-06"], Divisor::Elegiveis);
+    let review = preview(app, window(), &[(2, Some(&selected))]).await;
+    let calc = &review["vinculos"][0]["calculo"];
+    assert_eq!(calc["media_valor"], Value::Null);
+    assert_eq!(
+        calc["media_horas"]
+            .as_str()
+            .unwrap()
+            .parse::<module_esocial::model::Decimal>()
+            .unwrap(),
+        "8.5".parse::<module_esocial::model::Decimal>().unwrap(),
+    );
+    assert_eq!(months[1]["valor"], "200");
+    sqlx::query("DELETE FROM esocial.overtime_reporting_rules WHERE company_id=1 AND code='HX'")
+        .execute(owner)
+        .await
+        .unwrap();
+
+    let ids = (1..=62)
+        .filter(|id| *id != 3)
+        .map(|id| (id, None))
+        .collect::<Vec<_>>();
+    let result = preview(app, window(), &ids[..60]).await;
+    assert_eq!(result["vinculos"].as_array().unwrap().len(), 60);
+    let (status, _) = request(
+        app,
+        PREVIEW,
+        Some(json!({
+            "janela": window(),
+            "vinculos": ids.iter().map(|(id, _)| json!({"vinculo":id})).collect::<Vec<_>>()
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+}
+
 async fn material_changes_require_reconfirmation(owner: &PgPool, app: &Router) {
     let draft = choose(&["2025-05"], Divisor::Elegiveis);
     let before = confirmed_save(app, 1, 2, draft.clone(), "Configuração revisada").await;
@@ -594,6 +670,7 @@ async fn review_calculates_by_link_and_preserves_audit_across_conflicts_and_revo
     let draft = calculate(&app).await;
     list_and_scope(&app).await;
     race(&owner, &app, draft).await;
+    table_rules_and_batch_boundary(&owner, &app).await;
     material_changes_require_reconfirmation(&owner, &app).await;
     revoke_during_save(&owner, &app).await;
     assert!(

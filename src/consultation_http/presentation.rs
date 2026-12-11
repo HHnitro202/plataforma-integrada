@@ -173,7 +173,11 @@ fn format_average_warning(
     format!("Médias parciais. {}.", reasons.join(" · "))
 }
 
-pub(super) fn report(query: &Query, mut report: Report) -> ReportView {
+pub(super) fn report(
+    query: &Query,
+    mut report: Report,
+    configuracao_aplicada: Vec<AppliedMonth>,
+) -> ReportView {
     let columns = report.columns.len();
     let detail = report
         .detail
@@ -216,6 +220,7 @@ pub(super) fn report(query: &Query, mut report: Report) -> ReportView {
         has_percentage: report.percentage.is_some(),
         percentage: percentage(report.percentage.as_ref()),
         catalogs: report.catalogs,
+        configuracao_aplicada,
         applied_filters: applied_filters(query),
         period_summary,
         missing_periods,
@@ -372,6 +377,7 @@ fn worker_detail(mut detail: Detail, report: &Report) -> DetailView {
             .into_iter()
             .map(|item| OriginalItemView {
                 period: item.period,
+                competence: item.assessed_competence,
                 rubric: item.rubric,
                 matricula: item.matricula,
                 quantity: original_quantity(item.quantity),

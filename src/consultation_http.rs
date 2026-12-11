@@ -106,7 +106,7 @@ async fn report(
 ) -> Result<Json<Report>, Problem> {
     let Json(query) = data.map_err(Problem::json)?;
     Ok(Json(
-        load_report(&service, &who, query, |_, report| report).await?,
+        load_report(&service, &who, query, |_, report, _| report).await?,
     ))
 }
 
@@ -126,7 +126,7 @@ async fn load_report<T: Send + 'static>(
     service: &Service,
     who: &Principal,
     mut query: Query,
-    render: impl FnOnce(&Query, Report) -> T + Send + 'static,
+    render: impl FnOnce(&Query, Report, Vec<AppliedMonth>) -> T + Send + 'static,
 ) -> Result<T, Problem> {
     who.company(&service.pool, "payroll.read", query.company_id)
         .await?;
@@ -137,7 +137,8 @@ async fn load_report<T: Send + 'static>(
             "Há consultas em andamento. Tente novamente.",
         )
     })?;
-    let (input, worker_data) = repository::snapshot(&service.pool, &query, &periods).await?;
+    let (input, worker_data, applied) =
+        repository::snapshot(&service.pool, &query, &periods).await?;
     let result = tokio::task::spawn_blocking(move || {
         let _capacity = capacity;
         let mut result = calculate(&query, periods, input).map_err(|error| {
@@ -157,7 +158,7 @@ async fn load_report<T: Send + 'static>(
             detail.more_sources = worker_data.more_sources;
             detail.original_items = worker_data.original_items;
         }
-        Ok::<_, Problem>(render(&query, result))
+        Ok::<_, Problem>(render(&query, result, applied))
     })
     .await
     .map_err(|_| Problem::unavailable())??;

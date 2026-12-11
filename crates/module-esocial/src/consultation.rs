@@ -347,6 +347,8 @@ pub struct ProfileLine {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OriginalItem {
     pub period: String,
+    #[serde(skip)]
+    pub assessed_competence: Option<String>,
     pub rubric: RubricKey,
     pub matricula: Option<String>,
     pub quantity: Option<Decimal>,

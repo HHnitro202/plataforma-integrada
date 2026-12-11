@@ -1,3 +1,6 @@
+pub(crate) mod configuration;
+
+use crate::payroll_workspace_page::PayrollWorkspace;
 use crate::working_company::WorkingCompany;
 use crate::{
     consultation_period::{period_problem, PeriodOptions},
@@ -5,7 +8,10 @@ use crate::{
     registry::{browser_only, registration_input::format_number},
 };
 use leptos::prelude::*;
-use leptos_router::components::A;
+use leptos_router::{
+    components::A,
+    hooks::{use_location, use_query_map},
+};
 use module_esocial::rubrics::Options;
 use module_esocial::{consultation::*, registry::Status};
 use platform_core::identifier::IdentifierKind;
@@ -39,6 +45,7 @@ struct Screen {
     tab: RwSignal<Tab>,
     rules_open: RwSignal<bool>,
     catalog_options: RwSignal<Options>,
+    catalog_error: RwSignal<Option<String>>,
 }
 
 impl Screen {
@@ -48,6 +55,10 @@ impl Screen {
 
     fn draft(self) -> ConsultationInput {
         let mut query = self.query.get();
+        if query.reference_profile {
+            query.catalog_id = None;
+            query.profile_id = None;
+        }
         query.page = 1;
         query.worker = None;
         ConsultationInput {
@@ -251,8 +262,9 @@ impl Screen {
         query.query.overrides.push(rule);
         self.query.update(|draft| {
             if draft.reference_profile == query.query.reference_profile
-                && draft.catalog_id == query.query.catalog_id
-                && draft.profile_id == query.query.profile_id
+                && (draft.reference_profile
+                    || (draft.catalog_id == query.query.catalog_id
+                        && draft.profile_id == query.query.profile_id))
                 && draft.company_id == query.query.company_id
             {
                 draft.overrides.clone_from(&query.query.overrides);
@@ -264,6 +276,12 @@ impl Screen {
 
 #[component]
 pub(crate) fn ConsultationPage() -> AnyView {
+    let pathname = use_location().pathname;
+    let query = use_query_map();
+    let conference = RwSignal::new(
+        pathname.with_untracked(|path| path == "/esocial/medias")
+            || query.with_untracked(|query| query.get("modo").as_deref() == Some("conferencia")),
+    );
     let screen = Screen {
         query: RwSignal::new(Query::default()),
         applied: RwSignal::new(None),
@@ -282,13 +300,14 @@ pub(crate) fn ConsultationPage() -> AnyView {
         tab: RwSignal::new(Tab::Monthly),
         rules_open: RwSignal::new(false),
         catalog_options: RwSignal::new(Options::default()),
+        catalog_error: RwSignal::new(None),
     };
     Effect::new(move |_| {
         browser_only! {
             leptos::task::spawn_local(async move {
                 let options = api::get("/api/esocial/rubricas").await;
                 if screen.catalog_options.is_disposed() { return; }
-                match options { Ok(options) => screen.catalog_options.set(options), Err(error) => screen.error.set(Some(error)) }
+                match options { Ok(options) => screen.catalog_options.set(options), Err(error) => screen.catalog_error.set(Some(error)) }
             });
         }
     });
@@ -298,23 +317,98 @@ pub(crate) fn ConsultationPage() -> AnyView {
             screen.company(selected);
         }
     });
+    browser_only! {
+        let listener = leptos::leptos_dom::helpers::window_event_listener_untyped(
+            "beforeunload",
+            move |event| {
+                if screen.context.dirty.get_untracked() {
+                    event.prevent_default();
+                }
+            },
+        );
+        on_cleanup(move || listener.remove());
+    }
+    let selection = Signal::derive(move || {
+        screen.query.with(|query| RuleSelection {
+            catalog_id: query.catalog_id,
+            profile_id: query.profile_id,
+        })
+    });
     view! {
         <section class="content registry-page consultation-page">
-            <div class="section-head"><h1>"Consulta de horas extras"</h1>
+            <div class="section-head"><h1>"Consulta"</h1>
                 <Show when=move || screen.context.inspect(|page| page.rubrics)>
                     <A href=move || crate::working_company::scoped_path("/esocial/rubricas", screen.context.active())>"Gerenciar catálogos e perfis"</A>
                 </Show>
             </div>
-            <Filters screen/>
-            {move || screen.error.get().map(|error| view!{<p role="alert" class="notice">{error}</p>})}
-            <p role="status">{move || if screen.period_busy.get() {
-                Some("Carregando competências…")
-            } else if screen.busy.get() {
-                Some("Consultando remuneração…")
-            } else { None }}</p>
-            {move || screen.result.get().map(|report| view!{<Results screen report/>})}
+            <div class="payroll-actions consultation-modes" role="group" aria-label="Modo de consulta">
+                <button type="button" class="registry-secondary" aria-pressed=move || (!conference.get()).to_string()
+                    on:click=move |_| conference.set(false)>"Histórico de horas extras"</button>
+                <button type="button" class="registry-secondary" aria-pressed=move || conference.get().to_string()
+                    on:click=move |_| conference.set(true)>"Conferência por vínculo"</button>
+            </div>
+            <CatalogFields screen conference/>
+            {move || screen.catalog_error.get().map(|error| view!{<p role="alert" class="notice">{error}</p>})}
+            <div class="consultation-mode" hidden=move || conference.get()>
+                <Filters screen/>
+                {move || screen.error.get().map(|error| view!{<p role="alert" class="notice">{error}</p>})}
+                <p role="status">{move || if screen.period_busy.get() {
+                    Some("Carregando competências…")
+                } else if screen.busy.get() {
+                    Some("Consultando remuneração…")
+                } else { None }}</p>
+                {move || screen.result.get().map(|report| view!{<Results screen report/>})}
+            </div>
+            <div class="consultation-mode averages-page" hidden=move || !conference.get()>
+                <PayrollWorkspace selection/>
+            </div>
         </section>
     }.into_any()
+}
+
+#[component]
+fn CatalogFields(screen: Screen, conference: RwSignal<bool>) -> impl IntoView {
+    let query = screen.query;
+    let reference = move || !conference.get() && query.with(|q| q.reference_profile);
+    view! {
+        <fieldset class="payroll-card consultation-criteria">
+            <legend>"Configuração financeira"</legend>
+            <div class="payroll-fields">
+                <label class="payroll-field">"Catálogo de rubricas"
+                    <select disabled=reference on:change=move |event| {
+                        query.update(|q| {
+                            q.catalog_id = event_target_value(&event).parse().ok();
+                            q.overrides.clear();
+                        });
+                    }>
+                        <option value="company" prop:selected=move ||reference() || query.with(|q|q.catalog_id.is_none())>"Catálogo associado à empresa"</option>
+                        {move || screen.catalog_options.get().catalogs.into_iter().map(|item|view!{
+                            <option value=item.id.to_string() prop:selected=move ||!reference() && query.with(|q|q.catalog_id==Some(item.id))>
+                                {format!("{} · {}",item.name,item.source)}
+                            </option>
+                        }).collect_view()}
+                    </select>
+                </label>
+                <label class="payroll-field">"Perfil de cálculo"
+                    <select on:change=move |event| {
+                        let value = event_target_value(&event);
+                        query.update(|q| {
+                            if !conference.get_untracked() { q.reference_profile = value == "reference"; }
+                            if value != "reference" { q.profile_id = value.parse().ok(); }
+                            q.overrides.clear();
+                        });
+                    }>
+                        <option value="company" prop:selected=move ||!reference() && query.with(|q|q.profile_id.is_none())>"Perfil associado à empresa"</option>
+                        {move || screen.catalog_options.get().profiles.into_iter().map(|item|view!{
+                            <option value=item.id.to_string() prop:selected=move ||!reference() && query.with(|q|q.profile_id==Some(item.id))>{item.name}</option>
+                        }).collect_view()}
+                        <option value="reference" hidden=move || conference.get() disabled=move || conference.get()
+                            prop:selected=reference>"Perfil da planilha de referência"</option>
+                    </select>
+                </label>
+            </div>
+        </fieldset>
+    }
 }
 
 #[component]
@@ -333,37 +427,6 @@ fn Filters(screen: Screen) -> AnyView {
                     <input type="month" required disabled=move ||screen.period_busy.get()
                         prop:value=move || query.with(|q|q.last.clone())
                         on:input=move |event| query.update(|q|q.last=event_target_value(&event))/>
-                </label>
-                <label class="payroll-field">"Catálogo de rubricas"
-                    <select disabled=move ||query.with(|q|q.reference_profile)
-                        on:change=move |event| {
-                            let value=event_target_value(&event);
-                            query.update(|q| { q.catalog_id=value.parse().ok(); q.overrides.clear(); });
-                        }>
-                        <option value="company" prop:selected=move ||query.with(|q|q.catalog_id.is_none())>"Catálogo associado à empresa"</option>
-                        {move || screen.catalog_options.get().catalogs.into_iter().map(|item|view!{
-                            <option value=item.id.to_string() prop:selected=move ||query.with(|q|q.catalog_id==Some(item.id))>
-                                {format!("{} · {}",item.name,item.source)}
-                            </option>
-                        }).collect_view()}
-                    </select>
-                </label>
-                <label class="payroll-field">"Perfil de cálculo"
-                    <select on:change=move |event| {
-                            let value=event_target_value(&event);
-                            query.update(|q| {
-                                q.reference_profile=value=="reference";
-                                q.profile_id=value.parse().ok();
-                                if q.reference_profile { q.catalog_id=None; }
-                                q.overrides.clear();
-                            });
-                        }>
-                        <option value="company" prop:selected=move ||query.with(|q|!q.reference_profile && q.profile_id.is_none())>"Perfil associado à empresa"</option>
-                        {move || screen.catalog_options.get().profiles.into_iter().map(|item|view!{
-                            <option value=item.id.to_string() prop:selected=move ||query.with(|q|q.profile_id==Some(item.id))>{item.name}</option>
-                        }).collect_view()}
-                        <option value="reference" prop:selected=move ||query.with(|q|q.reference_profile)>"Perfil da planilha de referência"</option>
-                    </select>
                 </label>
             </div>
             <AdvancedFilters screen/>
@@ -563,8 +626,7 @@ fn Results(screen: Screen, report: ReportView) -> impl IntoView {
                 } else { None }
             }.map(|warning|view!{<p role="status" class="notice">{warning}</p>})}
             <p>{format!("{} resultados · {} com remuneração efetiva", report.worker_count, report.workers_with_remuneration)}</p>
-            {report.catalogs.iter().map(|entry|view!{<p>{format!("{} · {} · {} · {} a {}",entry.catalog,entry.source,
-                entry.profile.as_deref().unwrap_or("Perfil não definido"),entry.first,entry.last)}</p>}).collect_view()}
+            <configuration::AppliedConfiguration months=report.configuracao_aplicada.clone()/>
             {report.unclassified.then(||view!{<details class="consultation-rules notice">
                 <summary>"Rubricas a revisar. Os resultados são parciais."</summary>
                 <p><Show when=move || screen.context.inspect(|page|page.rubrics)>
@@ -756,6 +818,10 @@ fn WorkerDetail(screen: Screen, detail: DetailView, divisor: u32) -> impl IntoVi
         </div>
         <p>{format!("Matrículas: {} · {} · {} h",worker.matriculas.join(", "),worker.totals.value.clone(),worker.totals.hours.clone())}</p>
         <p>{period}</p>
+        <details class="consultation-rules">
+            <summary>"Critérios da memória histórica"</summary>
+            <p>"O histórico agrupa pelo período da parcela, com a apuração dentro da janela. Confira as duas datas nos itens originais. A conferência por vínculo usa parcelas mensais cuja apuração coincide com o período da parcela e vínculos identificados. O histórico aplica os filtros, o agrupamento e o escopo de classificação selecionados."</p>
+        </details>
         <p>{format!("Divisor mensal: {divisor} · Média mensal: {} · {} h",
             worker.average.value,worker.average.hours)}</p>
         <p>{worker.coverage.clone()}</p>
@@ -808,11 +874,11 @@ fn OriginalItems(items: Vec<OriginalItemView>) -> impl IntoView {
                     return view!{<p>"Nenhum item de remuneração efetiva neste período."</p>}.into_any();
                 }
                 view!{<div class="payroll-table-wrap" tabindex="0" role="region" aria-label="Itens originais de remuneração"><table class="payroll-table">
-                    <thead><tr><th scope="col">"Competência"</th><th scope="col">"Matrícula"</th><th scope="col">"Código"</th>
+                    <thead><tr><th scope="col">"Período da parcela"</th><th scope="col">"Apuração"</th><th scope="col">"Matrícula"</th><th scope="col">"Código"</th>
                         <th scope="col">"Tabela"</th><th scope="col">"Quantidade original"</th><th scope="col">"Valor original"</th>
                         <th scope="col">"Fator"</th><th scope="col">"Natureza no recibo"</th></tr></thead>
                     <tbody>{items.iter().map(|item|view!{<tr>
-                        <td>{item.period.clone()}</td><td>{item.matricula.clone().unwrap_or_else(||"—".into())}</td>
+                        <td>{item.period.clone()}</td><td>{item.competence.clone().unwrap_or_else(|| "—".into())}</td><td>{item.matricula.clone().unwrap_or_else(||"—".into())}</td>
                         <td>{item.rubric.code.clone()}</td><td>{item.rubric.table.clone().unwrap_or_else(||"—".into())}</td>
                         <td>{item.quantity.clone()}</td><td>{item.amount.clone()}</td>
                         <td>{item.factor.clone()}</td><td>{item.natures.join(", ")}</td>

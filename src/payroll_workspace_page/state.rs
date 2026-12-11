@@ -8,7 +8,7 @@ use crate::{
     working_company::{confirm_switch, WorkingCompany},
 };
 use leptos::prelude::*;
-use module_esocial::payroll_review::*;
+use module_esocial::{consultation::RuleSelection, payroll_review::*};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -53,6 +53,8 @@ impl Edit {
 #[derive(Clone, Copy)]
 pub(super) struct PageState {
     pub context: WorkingCompany,
+    configuration: Signal<RuleSelection>,
+    applied_configuration: RwSignal<RuleSelection>,
     pub purpose: RwSignal<Purpose>,
     pub reference: RwSignal<String>,
     pub first: RwSignal<String>,
@@ -77,9 +79,11 @@ pub(super) struct PageState {
 }
 
 impl PageState {
-    pub fn new(context: WorkingCompany) -> Self {
+    pub fn new(context: WorkingCompany, configuration: Signal<RuleSelection>) -> Self {
         let state = Self {
             context,
+            configuration,
+            applied_configuration: RwSignal::new(RuleSelection::default()),
             purpose: RwSignal::new(Purpose::default()),
             reference: RwSignal::new(String::new()),
             first: RwSignal::new(String::new()),
@@ -117,7 +121,7 @@ impl PageState {
                 }
                 company
             });
-            Effect::new(move |_| state.context.dirty.set(state.edits.with(|edits| edits.values().any(Edit::changed))));
+            Effect::new(move |_| state.context.dirty.set(state.edits.with(|edits| edits.values().any(|edit| edit.changed() || !edit.reason.trim().is_empty()))));
         }
         state
     }
@@ -133,7 +137,8 @@ impl PageState {
     }
 
     pub fn stale(self) -> bool {
-        self.applied.get() != self.window()
+        self.applied_configuration.get() != self.configuration.get()
+            || self.applied.get() != self.window()
             || self.report.with(|report| {
                 report.as_ref().is_some_and(|batch| {
                     self.selected.with(|choices| {
@@ -200,9 +205,11 @@ impl PageState {
     }
 
     pub fn remove(self, id: i64) {
-        let dirty = self
-            .edits
-            .with_untracked(|state| state.get(&id).is_some_and(Edit::changed));
+        let dirty = self.edits.with_untracked(|state| {
+            state
+                .get(&id)
+                .is_some_and(|edit| edit.changed() || !edit.reason.trim().is_empty())
+        });
         if confirm_switch(dirty) {
             self.selected
                 .update(|choices| choices.retain(|choice| choice.vinculo != id));
@@ -253,7 +260,7 @@ impl PageState {
                 vinculo: link.vinculo,
                 rascunho: (!reset).then(|| drafts.get(&link.vinculo).map(|edit| edit.draft.clone())).flatten(),
             }).collect();
-            let input = Consult { janela: window, configuracao: Default::default(), vinculos };
+            let input = Consult { janela: window, configuracao: self.configuration.get_untracked(), vinculos };
             let generation = self.report_generation.get_untracked().wrapping_add(1);
             self.report_generation.set(generation);
             self.busy.set(true);
@@ -264,7 +271,10 @@ impl PageState {
                 if self.report_generation.is_disposed() || self.report_generation.get_untracked() != generation { return; }
                 self.busy.set(false);
                 match response {
-                    Ok(batch) => self.apply_result(input.janela, batch, reset),
+                    Ok(batch) => {
+                        self.applied_configuration.set(input.configuracao);
+                        self.apply_result(input.janela, batch, reset);
+                    },
                     Err(error) => self.error.set(Some(error)),
                 }
             });
@@ -296,6 +306,15 @@ impl PageState {
         self.report.set(Some(report));
     }
 
+    pub fn rebase(self, id: i64, stored: Versioned) {
+        browser_only! {
+            if window_confirm("Usar a versão mais recente como base e manter suas alterações locais?") {
+                self.edits.update(|edits| if let Some(edit) = edits.get_mut(&id) { edit.stored = stored; });
+                self.error.set(None);
+            }
+        }
+    }
+
     pub fn save(self, id: i64) {
         browser_only! {
             if untrack(|| self.stale()) || self.saving.get_untracked() { return; }
@@ -305,20 +324,24 @@ impl PageState {
                 batch.vinculos.iter().find(|row| row.vinculo.vinculo == id && row.usado == edit.draft)
                 .map(|row| row.confirmacao.clone())
             ));
-            let input = Save { janela, configuracao: Default::default(), confirmacao, vinculo: id, versao: edit.stored.versao, estado: edit.draft, justificativa: edit.reason };
+            let input = Save { janela, configuracao: self.applied_configuration.get_untracked(), confirmacao, vinculo: id, versao: edit.stored.versao, estado: edit.draft, justificativa: edit.reason };
             let generation = self.report_generation.get_untracked();
             self.saving.set(true);
             self.error.set(None);
             self.notice.set(None);
             leptos::task::spawn_local(async move {
-                let result = crate::registry::api::post("/api/esocial/medias/revisao", &input).await;
+                let result = crate::registry::api::post::<Versioned>("/api/esocial/medias/revisao", &input).await;
                 if self.report_generation.is_disposed() || self.report_generation.get_untracked() != generation { return; }
                 self.saving.set(false);
                 match result {
                     Ok(version) => {
                         self.edits.update(|edits| if let Some(edit) = edits.get_mut(&id) {
-                            edit.stored = version;
+                            edit.stored = version.clone();
                             edit.reason.clear();
+                        });
+                        self.report.update(|batch| if let Some(row) = batch.as_mut().and_then(|batch|
+                            batch.vinculos.iter_mut().find(|row| row.vinculo.vinculo == id)) {
+                            row.revisao = version;
                         });
                         self.notice.set(Some("Revisão salva.".into()));
                     }

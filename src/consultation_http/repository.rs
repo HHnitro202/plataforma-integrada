@@ -85,9 +85,9 @@ pub(super) async fn snapshot(
     pool: &PgPool,
     query: &Query,
     periods: &[String],
-) -> Result<(Dataset, WorkerDetailData)> {
-    let (input, detail, _) = reporting_snapshot(pool, query, periods, false).await?;
-    Ok((input, detail))
+) -> Result<(Dataset, WorkerDetailData, Vec<AppliedMonth>)> {
+    let (input, detail, _, applied) = reporting_snapshot(pool, query, periods, false).await?;
+    Ok((input, detail, applied))
 }
 
 pub(super) async fn export_snapshot(
@@ -95,7 +95,7 @@ pub(super) async fn export_snapshot(
     query: &Query,
     periods: &[String],
 ) -> Result<(Dataset, CompanyRegistration)> {
-    let (input, _, registration) = reporting_snapshot(pool, query, periods, true).await?;
+    let (input, _, registration, _) = reporting_snapshot(pool, query, periods, true).await?;
     Ok((input, registration.ok_or_else(Problem::missing)?))
 }
 
@@ -104,7 +104,12 @@ async fn reporting_snapshot(
     query: &Query,
     periods: &[String],
     for_export: bool,
-) -> Result<(Dataset, WorkerDetailData, Option<CompanyRegistration>)> {
+) -> Result<(
+    Dataset,
+    WorkerDetailData,
+    Option<CompanyRegistration>,
+    Vec<AppliedMonth>,
+)> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -181,8 +186,8 @@ async fn reporting_snapshot(
         },
     )
     .await?;
-    let (rules, catalogs) = if query.reference_profile {
-        (Vec::new(), Vec::new())
+    let (rules, catalogs, applied) = if query.reference_profile {
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
         let selection = RuleSelection {
             catalog_id: query.catalog_id,
@@ -191,7 +196,8 @@ async fn reporting_snapshot(
         let resolved =
             super::configuration::load(&mut tx, query.company_id, selection, periods).await?;
         let catalogs = resolved.historical_catalogs();
-        (resolved.rules, catalogs)
+        let applied = resolved.months();
+        (resolved.rules, catalogs, applied)
     };
     let pending: Vec<(Option<String>, Option<String>, String)> = sqlx::query_as(
         "SELECT DISTINCT e.cpf,p.name,coalesce(e.competence,'')
@@ -242,6 +248,7 @@ async fn reporting_snapshot(
         },
         detail,
         registration,
+        applied,
     ))
 }
 
@@ -336,6 +343,7 @@ async fn worker_detail(
             .into_iter()
             .map(|row| OriginalItem {
                 period: row.period,
+                assessed_competence: Some(row.competence.clone()),
                 rubric: RubricKey {
                     code: row.code,
                     table: Some(row.rubric_table),

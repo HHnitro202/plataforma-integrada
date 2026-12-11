@@ -1,7 +1,7 @@
 //! Wire contract for the browser. Financial figures are ready to display.
 use module_esocial::consultation::{
-    AppliedCatalog, ClassificationIssue, CompanyOption, Employment, Query, Rubric, RubricKey,
-    Source, WorkerKey,
+    AppliedCatalog, AppliedMonth, ClassificationIssue, CompanyOption, Employment, Query, Rubric,
+    RubricKey, Source, WorkerKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,8 @@ pub(crate) struct ReportView {
     pub percentage: PercentageView,
     pub has_percentage: bool,
     pub catalogs: Vec<AppliedCatalog>,
+    #[serde(default)]
+    pub configuracao_aplicada: Vec<AppliedMonth>,
     pub applied_filters: String,
     pub period_summary: String,
     pub missing_periods: Vec<String>,
@@ -113,6 +115,8 @@ pub(crate) struct ProfileLineView {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct OriginalItemView {
     pub period: String,
+    #[serde(default)]
+    pub competence: Option<String>,
     pub rubric: RubricKey,
     pub matricula: Option<String>,
     pub quantity: String,

@@ -115,7 +115,7 @@ async fn verify_publication() -> Result<()> {
         let periods = validate(&mut query)
             .map_err(|_| anyhow::anyhow!("The application rejected the expected query"))?;
         findings.equal("Validated competences", &spec.periods, &periods);
-        let (dataset, _) = repository::snapshot(&pool, &query, &periods)
+        let (dataset, _, _) = repository::snapshot(&pool, &query, &periods)
             .await
             .map_err(|_| anyhow::anyhow!("Cannot read the published consultation"))?;
         let mut published = Model::build(&spec, &dataset.remuneration, &mut findings)?;

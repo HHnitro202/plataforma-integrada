@@ -165,6 +165,8 @@ pub struct Periods {
     pub gozo: Option<Period>,
     pub explicacao: String,
     pub afastamentos: Vec<AbsencePeriod>,
+    #[serde(default)]
+    pub afastamentos_na_janela: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -243,4 +245,6 @@ pub struct Calculation {
     pub media_horas: Option<Decimal>,
     pub aviso: Option<String>,
     pub aviso_horas: Option<String>,
+    #[serde(default)]
+    pub aviso_valor: Option<String>,
 }

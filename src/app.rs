@@ -77,7 +77,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/esocial/previa") view=crate::esocial::ImportPage/>
                     <Route path=path!("/esocial/importacoes") view=crate::ingest_page::ImportHistoryPage/>
                     <Route path=path!("/esocial/pendencias") view=crate::pending_page::PendingPage/>
-                    <Route path=path!("/esocial/medias") view=crate::payroll_workspace_page::PayrollWorkspace/>
+                    <Route path=path!("/esocial/medias") view=crate::consultation_page::ConsultationPage/>
                     <Route path=path!("/esocial/horas-extras/consulta") view=crate::consultation_page::ConsultationPage/>
                     <Route path=path!("/esocial/rubricas") view=crate::rubric_page::RubricPage/>
                     <Route path=path!("/empresas") view=crate::registry::Companies/>
@@ -153,7 +153,7 @@ fn Dashboard() -> impl IntoView {
                 let links = [
                     (Screen::Companies, "Cadastro", "Empresas", "Consulte inscrições e estabelecimentos."),
                     (Screen::Workers, "Departamento Pessoal", "Trabalhadores", "Consulte pessoas e vínculos."),
-                    (Screen::Consultation, "eSocial", "Consulta de horas extras", "Consulte remuneração por competência."),
+                    (Screen::Consultation, "eSocial", "Consulta", "Consulte horas extras ou confira competências por vínculo."),
                     (Screen::History, "eSocial", "Histórico de importações", "Acompanhe os resultados dos envios."),
                     (Screen::Import, "eSocial", "Importar eventos", "Envie arquivos de eventos em manutenção."),
                     (Screen::RegistryImport, "Departamento Pessoal", "Importar relação", "Revise a relação de trabalhadores em XLSX."),

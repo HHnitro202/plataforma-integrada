@@ -331,7 +331,11 @@ async fn renders_operational_pages_with_the_shared_shell() {
         ("/esocial/importar", "Importar eventos eSocial"),
         ("/esocial/importacoes", "Histórico de importações"),
         ("/esocial/pendencias", "Pendências do eSocial"),
-        ("/esocial/horas-extras/consulta", "Consulta de horas extras"),
+        (
+            "/esocial/horas-extras/consulta",
+            "Histórico de horas extras",
+        ),
+        ("/esocial/medias", "Conferência por vínculo"),
         (
             "/departamento-pessoal/trabalhadores",
             "Trabalhadores e vínculos",
@@ -344,6 +348,11 @@ async fn renders_operational_pages_with_the_shared_shell() {
         assert_eq!(html.matches("id=\"platform-navigation\"").count(), 1);
         assert_eq!(html.matches("<main ").count(), 1);
         assert!(html.contains(heading), "missing {heading} from {route}");
+        if matches!(route, "/esocial/horas-extras/consulta" | "/esocial/medias") {
+            assert!(html.contains("Histórico de horas extras"));
+            assert!(html.contains("Conferência por vínculo"));
+            assert_eq!(html.matches("Configuração financeira").count(), 1);
+        }
         assert!(!html.contains("href=\"/administracao\""), "{route}");
     }
 }

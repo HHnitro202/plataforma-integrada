@@ -96,9 +96,15 @@ mod tests {
 
     #[test]
     fn signatures_are_independent_of_database_row_order_and_keep_duplicates() {
-        let first = digest(ordered(&["b", "a"]).unwrap()).unwrap();
-        let ordered_differently = digest(ordered(&["a", "b"]).unwrap()).unwrap();
-        let repeated = digest(ordered(&["a", "a", "b"]).unwrap()).unwrap();
+        let hash = |rows: &[&str]| {
+            ordered(rows)
+                .and_then(digest)
+                .map_err(|_| "fixture must serialize")
+                .unwrap()
+        };
+        let first = hash(&["b", "a"]);
+        let ordered_differently = hash(&["a", "b"]);
+        let repeated = hash(&["a", "a", "b"]);
         assert_eq!(first, ordered_differently);
         assert_ne!(first, repeated);
     }
